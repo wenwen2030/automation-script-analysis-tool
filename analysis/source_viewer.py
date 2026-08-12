@@ -38,6 +38,8 @@ class SourceViewer(ttk.Frame):
         self.search_dir = search_dir or DEFAULT_SCRIPT_DIR
         self._file_path = None
         self._raw_content = ""
+        self._disposed = False
+        self._load_generation = 0
 
         # 顶部信息
         info_frame = ttk.Frame(self)
@@ -83,32 +85,87 @@ class SourceViewer(ttk.Frame):
         self.code_text.tag_configure("lineno", foreground="#888888")
         self.code_text.tag_configure("hl_line", background="#3a3a00")
 
-        # Ctrl+F / Ctrl+S
-        self.bind_all("<Control-f>", lambda e: self.search_bar.toggle(), add="+")
-        self.bind_all("<Control-s>", lambda e: self._save_file(), add="+")
+        # 快捷键由所属AnalysisDialog绑定,避免bind_all在窗口销毁后残留回调。
 
         # 异步加载
         self.reload()
 
     def reload(self):
-        self.path_var.set("正在搜索脚本源码...")
-        threading.Thread(target=self._load, daemon=True).start()
+        if self._disposed:
+            return
+        self._load_generation += 1
+        generation = self._load_generation
+        script_name = self.script_name
+        try:
+            self.path_var.set("正在搜索脚本源码...")
+        except tk.TclError:
+            self.dispose()
+            return
+        threading.Thread(
+            target=self._load,
+            args=(generation, script_name),
+            daemon=True,
+        ).start()
 
-    def _load(self):
-        path = find_script_file(self.script_name, self.search_dir)
+    def _load(self, generation, script_name):
+        """后台读取源码,所有Tk操作通过安全调度回到主线程。"""
+        path = find_script_file(script_name, self.search_dir)
         if path and os.path.isfile(path):
             try:
                 with open(path, "r", encoding="utf-8", errors="replace") as f:
                     content = f.read()
-                self._file_path = path
-                self.after(0, lambda: self._render(path, content))
-            except Exception as e:
-                self.after(0, lambda: self._show_error(f"读取失败: {e}"))
+                self._schedule_result(
+                    generation,
+                    lambda: self._render(path, content),
+                )
+            except Exception as exc:
+                error = str(exc)
+                self._schedule_result(
+                    generation,
+                    lambda msg=error: self._show_error(f"读取失败: {msg}"),
+                )
         else:
-            self.after(0, lambda: self._show_error(
-                f"未找到脚本源码\n搜索目录: {self.search_dir}\n脚本名: {self.script_name}"))
+            message = (
+                f"未找到脚本源码\n搜索目录: {self.search_dir}"
+                f"\n脚本名: {script_name}"
+            )
+            self._schedule_result(
+                generation,
+                lambda msg=message: self._show_error(msg),
+            )
+
+    def _schedule_result(self, generation, callback):
+        if self._disposed:
+            return
+        try:
+            self.after(
+                0,
+                lambda: self._apply_result(generation, callback),
+            )
+        except (tk.TclError, RuntimeError):
+            pass
+
+    def _apply_result(self, generation, callback):
+        if self._disposed or generation != self._load_generation:
+            return
+        try:
+            callback()
+        except tk.TclError:
+            self.dispose()
+
+    def dispose(self):
+        """使后台结果失效并取消子组件回调,可重复调用。"""
+        if self._disposed:
+            return
+        self._disposed = True
+        self._load_generation += 1
+        try:
+            self.search_bar.dispose()
+        except (tk.TclError, AttributeError):
+            pass
 
     def _render(self, path, content):
+        self._file_path = path
         self.path_var.set(f"源码: {path}")
         self._raw_content = content
         self._show_readonly(content)

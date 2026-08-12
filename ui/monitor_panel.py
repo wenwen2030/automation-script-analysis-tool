@@ -83,16 +83,19 @@ class MonitorPanel:
         self.result_tree.heading("result", text="结果")
         self.result_tree.heading("time", text="时间")
         self.result_tree.column("script", width=180, minwidth=100)
-        self.result_tree.column("result", width=60, minwidth=40, anchor="center")
+        self.result_tree.column("result", width=95, minwidth=80, anchor="center")
         self.result_tree.column("time", width=70, minwidth=50, anchor="center")
         self.result_tree.tag_configure("pass", foreground="#1aaa55")
         self.result_tree.tag_configure("fail", foreground="#e53935")
+        self.result_tree.tag_configure("unsupported", foreground="#d9822b")
         res_sb = ttk.Scrollbar(left_frame, orient=tk.VERTICAL, command=self.result_tree.yview)
         self.result_tree.config(yscrollcommand=res_sb.set)
         self.result_tree.pack(side="left", fill="both", expand=True)
         res_sb.pack(side="left", fill="y")
 
-        self.stats_var = tk.StringVar(value="PASS: 0    FAIL: 0    总计: 0")
+        self.stats_var = tk.StringVar(
+            value="PASS: 0    FAIL: 0    UNSUPPORTED: 0    总计: 0"
+        )
         ttk.Label(left_frame, textvariable=self.stats_var,
                   font=("Segoe UI", 9, "bold")).pack(pady=(8, 0))
         paned.add(left_frame, weight=1)
@@ -118,6 +121,11 @@ class MonitorPanel:
 
         self.root.update_idletasks()
         theme.apply(self.root)
+
+        # tag_configure 必须在 theme apply 之后,否则可能被主题覆盖
+        self.result_tree.tag_configure("pass", foreground="#1aaa55")
+        self.result_tree.tag_configure("fail", foreground="#e53935")
+        self.result_tree.tag_configure("unsupported", foreground="#d9822b")
 
     def log(self, msg, tag="info"):
         def _append():
@@ -214,7 +222,13 @@ class MonitorPanel:
 
     def _add_result(self, script_name, result):
         def _add():
-            tag = "pass" if result.lower() == "pass" else "fail"
+            result_lower = result.lower()
+            if result_lower == "pass":
+                tag = "pass"
+            elif result_lower == "unsupported":
+                tag = "unsupported"
+            else:
+                tag = "fail"
             self.result_tree.insert("", "end",
                                     values=(script_name, result.upper(), time.strftime("%H:%M")),
                                     tags=(tag,))
@@ -224,8 +238,14 @@ class MonitorPanel:
 
     def _update_stats(self):
         pass_count = sum(1 for _, r in self.results if r.lower() == "pass")
-        fail_count = sum(1 for _, r in self.results if r.lower() != "pass")
-        self.stats_var.set(f"PASS: {pass_count}    FAIL: {fail_count}    总计: {len(self.results)}")
+        unsupported_count = sum(
+            1 for _, r in self.results if r.lower() == "unsupported"
+        )
+        fail_count = len(self.results) - pass_count - unsupported_count
+        self.stats_var.set(
+            f"PASS: {pass_count}    FAIL: {fail_count}    "
+            f"UNSUPPORTED: {unsupported_count}    总计: {len(self.results)}"
+        )
 
     def _on_stopped(self):
         self._stop_timer()

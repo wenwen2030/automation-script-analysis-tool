@@ -34,9 +34,9 @@ PALETTE = {
         "border": "#d0d0d0",
     },
     "dark": {
-        "bg": "#2b2b2b",
-        "fg": "#e0e0e0",
-        "select_bg": "#0078d4",
+        "bg": "#1e1e1e",  # 更深的背景,提高对比度
+        "fg": "#e8e8e8",  # 更亮的文字
+        "select_bg": "#1e90ff",  # 更亮的选中背景
         "select_fg": "#ffffff",
         "border": "#3c3c3c",
     },

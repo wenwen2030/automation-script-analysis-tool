@@ -1,6 +1,10 @@
 """AI 分析对话标签页 — 接入 DeepSeek API 分析脚本日志"""
 
+import json
+import os
+import sys
 import threading
+import time
 import tkinter as tk
 import tkinter.ttk as ttk
 
@@ -29,6 +33,28 @@ SYSTEM_PROMPT = """\
 """
 
 
+def _get_chat_history_dir():
+    """获取对话历史存储目录"""
+    if getattr(sys, 'frozen', False):
+        base = os.path.dirname(sys.executable)
+    else:
+        base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    history_dir = os.path.join(base, "chat_histories")
+    if not os.path.exists(history_dir):
+        try:
+            os.makedirs(history_dir)
+        except:
+            pass
+    return history_dir
+
+
+def _get_history_file(script_name):
+    """获取指定脚本的对话历史文件路径"""
+    # 清理文件名中的特殊字符
+    safe_name = "".join(c if c.isalnum() or c in ('_', '-') else '_' for c in script_name)
+    return os.path.join(_get_chat_history_dir(), f"{safe_name}.json")
+
+
 class AiChatTab(ttk.Frame):
     """AI 对话标签页，嵌入到分析窗口的 Notebook 中"""
 
@@ -45,7 +71,14 @@ class AiChatTab(ttk.Frame):
         self.messages = []  # 对话历史
         self._streaming = False
         self._client = None
+        self._history_loaded = False  # 防止重复加载
+        
+        # Token统计
+        self.total_tokens = 0
+        self.session_tokens = 0
+        
         self._build_ui()
+        self._load_cumulative_tokens()  # 加载累计Token
 
     def _build_ui(self):
         pal = theme.palette()
@@ -66,6 +99,11 @@ class AiChatTab(ttk.Frame):
         self.auto_log_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(toolbar, text="自动附带日志",
                         variable=self.auto_log_var).pack(side="left")
+
+        # Token统计显示
+        self.token_var = tk.StringVar(value="Token: 0")
+        ttk.Label(toolbar, textvariable=self.token_var, 
+                  foreground="#888888").pack(side="left", padx=(12, 0))
 
         ttk.Button(toolbar, text="清空对话", width=10,
                    command=self._clear_chat).pack(side="right")
@@ -203,13 +241,22 @@ class AiChatTab(ttk.Frame):
             )
 
             full_response = ""
+            chunk_count = 0
             for chunk in response:
                 if chunk.choices and chunk.choices[0].delta.content:
                     token = chunk.choices[0].delta.content
                     full_response += token
                     self.after(0, lambda t=token: self._append_stream_token(t))
+                chunk_count += 1
+                # DeepSeek在最后一个chunk里返回usage
+                if hasattr(chunk, 'usage') and chunk.usage:
+                    tokens = chunk.usage.total_tokens
+                    self.session_tokens += tokens
+                    self.total_tokens += tokens
+                    self.after(0, lambda t=tokens: self._update_token_display(t))
 
             self.messages.append({"role": "assistant", "content": full_response})
+            
             self.after(0, self._finish_stream)
 
         except Exception as e:
@@ -272,6 +319,9 @@ class AiChatTab(ttk.Frame):
         self.chat_text.config(state=tk.DISABLED)
         self._streaming = False
         self.send_btn.config(state=tk.NORMAL)
+        
+        # 保存对话历史
+        self._save_chat_history()
 
     def _on_api_error(self, err):
         """API 调用出错"""
@@ -292,10 +342,119 @@ class AiChatTab(ttk.Frame):
     def _clear_chat(self):
         """清空对话历史"""
         self.messages.clear()
+        self.session_tokens = 0
+        self._update_token_display(0)
         self.chat_text.config(state=tk.NORMAL)
         self.chat_text.delete("1.0", tk.END)
         self.chat_text.config(state=tk.DISABLED)
         self._client = None  # 重置客户端，允许切换配置
+        
+        # 清空保存的历史
+        if self.get_script_name_fn:
+            script_name = self.get_script_name_fn()
+            if script_name:
+                history_file = _get_history_file(script_name)
+                if os.path.exists(history_file):
+                    try:
+                        os.remove(history_file)
+                    except:
+                        pass
+
+    def _update_token_display(self, new_tokens=0):
+        """更新Token统计显示"""
+        self.token_var.set(f"Token: {self.session_tokens} (本次) / {self.total_tokens} (累计)")
+        # 保存累计Token
+        self._save_cumulative_tokens()
+
+    def _get_token_file(self):
+        """获取Token统计文件路径"""
+        history_dir = _get_chat_history_dir()
+        return os.path.join(history_dir, "token_stats.json")
+
+    def _save_cumulative_tokens(self):
+        """保存累计Token到文件"""
+        token_file = self._get_token_file()
+        try:
+            data = {"total_tokens": self.total_tokens}
+            with open(token_file, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+        except Exception:
+            pass
+
+    def _load_cumulative_tokens(self):
+        """加载累计Token"""
+        token_file = self._get_token_file()
+        if os.path.exists(token_file):
+            try:
+                with open(token_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                self.total_tokens = data.get("total_tokens", 0)
+                self._update_token_display()
+            except Exception:
+                pass
+
+    def _save_chat_history(self):
+        """保存对话历史到文件"""
+        if not self.messages:
+            return
+        
+        if not self.get_script_name_fn:
+            return
+        
+        script_name = self.get_script_name_fn()
+        if not script_name:
+            return
+        
+        history_file = _get_history_file(script_name)
+        
+        try:
+            data = {
+                "script_name": script_name,
+                "timestamp": time.time(),
+                "messages": self.messages,
+                "session_tokens": self.session_tokens
+            }
+            with open(history_file, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def _load_chat_history(self):
+        """加载对话历史"""
+        if not self.get_script_name_fn:
+            return
+        
+        script_name = self.get_script_name_fn()
+        if not script_name:
+            return
+        
+        history_file = _get_history_file(script_name)
+        
+        if not os.path.exists(history_file):
+            return
+        
+        try:
+            with open(history_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            
+            # 恢复对话历史
+            self.messages = data.get("messages", [])
+            self.session_tokens = data.get("session_tokens", 0)
+            
+            # 重新渲染对话
+            for msg in self.messages:
+                role = msg["role"]
+                content = msg["content"]
+                if role == "user":
+                    self._append_chat("user", content)
+                elif role == "assistant":
+                    self._append_chat("ai", content)
+            
+            self._update_token_display()
+            self._append_system(f"已加载历史对话 ({len(self.messages)} 条消息)")
+            
+        except Exception:
+            pass
 
     def _build_enhanced_prompt(self):
         """构建增强的system prompt: 基础规则 + 知识库匹配 + 分析经验"""

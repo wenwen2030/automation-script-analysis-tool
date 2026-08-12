@@ -14,6 +14,23 @@ from .integrations.updater import check_update
 
 
 def main():
+    # 首次运行时迁移配置(静默,不阻塞)
+    try:
+        from .utils.config_migrator import get_config_dir, get_config_files
+        from pathlib import Path
+        config_dir = get_config_dir()
+        config_files = get_config_files()
+        
+        # 如果配置文件少于3个,尝试迁移
+        existing = [f for f in config_files if (Path(config_dir) / f).exists()]
+        if len(existing) < 3:
+            from .utils.config_migrator import migrate_configs, get_old_config_dir
+            old_dir = get_old_config_dir()
+            if old_dir:
+                migrate_configs(old_dir)
+    except Exception:
+        pass  # 迁移失败不影响应用启动
+    
     # 启动时异步建立脚本索引（不阻塞UI）
     get_index().build_async()
 

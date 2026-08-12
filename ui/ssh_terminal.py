@@ -51,6 +51,8 @@ class SshTerminal(ttk.Frame):
         self.reader_thread = None
         self.connected = False
         self._stop_reader = threading.Event()
+        self._cancel_connect = False  # 取消连接标志
+        self._connect_timer_id = None  # 连接超时定时器
         if pyte:
             self.screen = pyte.HistoryScreen(COLS, ROWS, history=HISTORY_LINES, ratio=0.5)
             self.screen.set_mode(pyte.modes.LNM)
@@ -156,57 +158,150 @@ class SshTerminal(ttk.Frame):
         except: pass
 
     def toggle_connection(self):
-        self.disconnect() if self.connected else self.connect()
+        """切换连接状态: 已连接→断开, 连接中→取消, 未连接→连接"""
+        if self.connected:
+            self.disconnect()
+        elif self.connect_btn.cget("text") == "取消":
+            self._do_cancel_connect()
+        else:
+            self.connect()
 
     def connect(self):
+        """启动连接流程,启动超时检测"""
         if not pyte: return
         host = self.host_var.get().strip()
         if not host: return
+        
+        self._cancel_connect = False  # 重置取消标志
         proto = self.proto_var.get()
-        self.status_var.set("● 连接中..."); self.status_label.config(foreground="#0078d4")
-        self.connect_btn.config(state=tk.DISABLED)
+        self.status_var.set("● 连接中...")
+        self.status_label.config(foreground="#0078d4")
+        self.connect_btn.config(text="取消", state=tk.NORMAL)  # 改为"取消"按钮
+        
+        # 启动5秒超时检测
+        self._connect_timer_id = self.after(5000, self._check_connect_timeout)
+        
+        # 后台线程执行连接
         target = self._do_connect_telnet if proto == "Telnet" else self._do_connect_ssh
         threading.Thread(target=target, daemon=True).start()
 
+    def _do_cancel_connect(self):
+        """取消正在进行的连接"""
+        self._cancel_connect = True
+        self._clear_connect_timer()
+        self.status_var.set("● 已取消")
+        self.status_label.config(foreground="#888888")
+        self.connect_btn.config(text="连接", state=tk.NORMAL)
+    
+    def _check_connect_timeout(self):
+        """检查连接是否超时"""
+        # 如果已经连接或已取消,不执行超时逻辑
+        if self.connected or self._cancel_connect:
+            return
+        
+        self._clear_connect_timer()
+        self.status_var.set("● 连接超时")
+        self.status_label.config(foreground="#d9822b")
+        self.connect_btn.config(text="连接", state=tk.NORMAL)
+        try:
+            from tkinter import messagebox
+            messagebox.showwarning("连接超时", 
+                f"连接 {self.host_var.get().strip()} 超时\n\n请检查:\n1. 网络是否连通\n2. 主机地址是否正确\n3. 设备是否开机",
+                parent=self.winfo_toplevel())
+        except:
+            pass
+
     def _do_connect_ssh(self):
         try:
+            # 检查是否已取消
+            if self._cancel_connect:
+                return
+            
             self.client = paramiko.SSHClient()
             self.client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
             self.client.connect(self.host_var.get().strip(), port=int(self.port_var.get()),
                                 username=self.user_var.get().strip(), password=self.pass_var.get(),
                                 timeout=10, look_for_keys=False, allow_agent=False)
+            
+            # 再次检查是否在连接过程中被取消
+            if self._cancel_connect:
+                try: self.client.close()
+                except: pass
+                return
+            
             self.shell = self.client.invoke_shell(term="xterm-256color", width=COLS, height=ROWS)
             self.shell.settimeout(0.05)
-            self.connected = True; self._stop_reader.clear()
+            self.connected = True
+            self._stop_reader.clear()
             self.reader_thread = threading.Thread(target=self._reader_ssh, daemon=True)
             self.reader_thread.start()
             self.after(0, self._on_connected)
         except Exception as e:
-            self.after(0, lambda: self._on_connect_fail(str(e)))
+            # 用默认参数捕获异常消息的值,避免lambda闭包问题
+            err_msg = str(e)
+            self.after(0, lambda msg=err_msg: self._on_connect_fail(msg))
 
     def _do_connect_telnet(self):
         try:
+            # 检查是否已取消
+            if self._cancel_connect:
+                return
+            
             host = self.host_var.get().strip()
             port = int(self.port_var.get()) if self.port_var.get() else 23
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(10); sock.connect((host, port)); sock.settimeout(0.05)
-            self.tn = sock; self.connected = True; self._stop_reader.clear()
+            sock.settimeout(10)
+            sock.connect((host, port))
+            sock.settimeout(0.05)
+            
+            # 再次检查是否在连接过程中被取消
+            if self._cancel_connect:
+                try: sock.close()
+                except: pass
+                return
+            
+            self.tn = sock
+            self.connected = True
+            self._stop_reader.clear()
             self.reader_thread = threading.Thread(target=self._reader_telnet, daemon=True)
             self.reader_thread.start()
             self.after(0, self._on_connected)
         except Exception as e:
-            self.after(0, lambda: self._on_connect_fail(str(e)))
+            # 用默认参数捕获异常消息的值,避免lambda闭包问题
+            err_msg = str(e)
+            self.after(0, lambda msg=err_msg: self._on_connect_fail(msg))
 
     def _on_connected(self):
+        """连接成功回调,清理定时器并更新UI"""
+        self._clear_connect_timer()  # 清理超时定时器
         self.connect_btn.config(state=tk.NORMAL, text="断开")
-        self.status_var.set("● 已连接"); self.status_label.config(foreground="#1aaa55")
+        self.status_var.set("● 已连接")
+        self.status_label.config(foreground="#1aaa55")
         self.text.focus_set()
-        try: _save_terminal_settings({"host":self.host_var.get().strip(),"user":self.user_var.get().strip(),"password":self.pass_var.get(),"port":int(self.port_var.get())})
+        try: 
+            _save_terminal_settings({
+                "host": self.host_var.get().strip(),
+                "user": self.user_var.get().strip(),
+                "password": self.pass_var.get(),
+                "port": int(self.port_var.get())
+            })
         except: pass
 
+    def _clear_connect_timer(self):
+        """清理连接超时定时器"""
+        if self._connect_timer_id:
+            try:
+                self.after_cancel(self._connect_timer_id)
+            except:
+                pass
+            self._connect_timer_id = None
+
     def _on_connect_fail(self, err):
-        self.connect_btn.config(state=tk.NORMAL)
-        self.status_var.set("● 未连接"); self.status_label.config(foreground="#888888")
+        """连接失败回调,清理定时器并更新UI"""
+        self._clear_connect_timer()  # 清理超时定时器
+        self.connect_btn.config(text="连接", state=tk.NORMAL)
+        self.status_var.set("● 未连接")
+        self.status_label.config(foreground="#888888")
 
     def disconnect(self):
         self._stop_reader.set()
@@ -223,21 +318,56 @@ class SshTerminal(ttk.Frame):
         self.status_var.set("● 未连接"); self.status_label.config(foreground="#888888")
 
     def _reader_ssh(self):
+        """SSH数据读取线程,检测连接断开并更新UI状态"""
+        last_check_time = time.time()
+        check_interval = 1.0  # 每1秒主动检测一次连接状态
+        
         while not self._stop_reader.is_set() and self.shell:
             try:
                 if self.shell.recv_ready():
                     data = self.shell.recv(8192)
-                    if data: self._inbuf.put(data)
-                    else: break
-                else: time.sleep(0.02)
-            except: break
+                    if data:
+                        self._inbuf.put(data)
+                        last_check_time = time.time()  # 有数据说明连接正常
+                    else:
+                        # recv返回空数据,连接已断开
+                        break
+                else:
+                    # 没有数据就绪,短暂休眠
+                    time.sleep(0.02)
+                    
+                    # 定期主动检测连接状态
+                    if time.time() - last_check_time > check_interval:
+                        # 检查transport是否还活着
+                        try:
+                            if not self.shell.transport or not self.shell.transport.is_active():
+                                # transport已关闭,连接断开
+                                break
+                        except:
+                            # 检查失败,连接断开
+                            break
+                        
+                        # 更新检测时间
+                        last_check_time = time.time()
+                        
+            except (socket.timeout, socket.error, OSError):
+                # socket超时/错误,连接断开
+                break
+            except Exception:
+                # 其他异常(如paramiko异常),连接断开
+                break
+        
+        # 连接已断开,更新状态
+        self.connected = False
         try:
             if self.winfo_exists():
-                self.after(0, lambda: setattr(self, 'connected', False) or self.status_label.config(foreground="#888888") or self.status_var.set("● 未连接") or self.connect_btn.config(text="连接"))
+                def _update_ui():
+                    self.connect_btn.config(text="连接")
+                    self.status_var.set("● 未连接")
+                    self.status_label.config(foreground="#888888")
+                self.after(0, _update_ui)
         except (tk.TclError, RuntimeError):
-            self.connected = False
-        except (tk.TclError, RuntimeError):
-            self.connected = False
+            pass
 
     def _reader_telnet(self):
         while not self._stop_reader.is_set() and self.tn:
@@ -247,11 +377,17 @@ class SshTerminal(ttk.Frame):
                 else: break
             except socket.timeout: time.sleep(0.02)
             except: break
+        # 连接断开,更新UI状态
+        self.connected = False
         try:
             if self.winfo_exists():
-                self.after(0, lambda: setattr(self, 'connected', False) or self.status_label.config(foreground="#888888") or self.status_var.set("● 未连接") or self.connect_btn.config(text="连接"))
+                def _update_ui():
+                    self.connect_btn.config(text="连接")
+                    self.status_var.set("● 未连接")
+                    self.status_label.config(foreground="#888888")
+                self.after(0, _update_ui)
         except (tk.TclError, RuntimeError):
-            self.connected = False
+            pass
 
     def _schedule_refresh(self):
         try:

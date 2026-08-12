@@ -3,7 +3,15 @@
 import json
 import os
 import sys
+import time
 from .models import KBEntry
+
+# 内存缓存
+_kb_cache = {
+    "entries": None,
+    "timestamp": 0,
+    "ttl": 60  # 缓存有效期(秒)
+}
 from ..config import (
     KB_STORAGE_BACKEND as STORAGE_BACKEND,
     KB_REMOTE_HOST as REMOTE_KB_HOST,
@@ -12,7 +20,11 @@ from ..config import (
     KB_REMOTE_DIR as REMOTE_KB_DIR,
     FEISHU_APP_ID, FEISHU_APP_SECRET,
     FEISHU_BITABLE_TOKEN, FEISHU_TABLE_ID,
+    FEISHU_TCL_TABLE_ID, FEISHU_PYTHON_TABLE_ID,
 )
+
+# 当前使用的表格ID(根据脚本类型切换)
+_current_table_id = FEISHU_TCL_TABLE_ID  # 默认TCL表格
 
 REMOTE_KB_PATH = f"{REMOTE_KB_DIR}/knowledge_base.json"
 
@@ -126,31 +138,59 @@ def _merge(local, remote):
     return list(seen.values())
 
 
-def load_kb():
-    """加载知识库：根据后端配置选择数据源"""
+def load_kb(use_cache=True):
+    """加载知识库：根据后端配置选择数据源
+    
+    Args:
+        use_cache: 是否使用内存缓存(默认True),强制刷新时传False
+    """
+    global _kb_cache
+    
+    # 检查缓存
+    if use_cache and _kb_cache["entries"] is not None:
+        if time.time() - _kb_cache["timestamp"] < _kb_cache["ttl"]:
+            return _kb_cache["entries"]
+    
+    entries = None
+    
     if STORAGE_BACKEND == "feishu":
         remote = _feishu_read()
         if remote is not None:
             _save_local(remote)
-            return remote
-        return _load_local()
+            entries = remote
+        else:
+            entries = _load_local()
     elif STORAGE_BACKEND == "ssh":
         remote = _read_remote()
         local = _load_local()
         if remote is not None:
             merged = _merge(local, remote)
             _save_local(merged)
-            return merged
-        return local
+            entries = merged
+        else:
+            entries = local
     else:
-        return _load_local()
+        entries = _load_local()
+    
+    # 更新缓存
+    if entries is not None:
+        _kb_cache["entries"] = entries
+        _kb_cache["timestamp"] = time.time()
+    
+    return entries if entries else []
 
 
 def save_kb(entries):
-    """保存：根据后端配置选择存储方式"""
+    """保存：根据后端配置选择存储方式
+    
+    注意: 飞书后端不再调用全量写入(_feishu_write),避免并发覆盖问题
+    增量操作由 add_entry/delete_entry/update_entry 分别处理飞书同步
+    """
+    global _kb_cache
+    
     if STORAGE_BACKEND == "feishu":
+        # 飞书后端: 只写本地,不触发全量同步(增量操作已由add/delete/update处理)
         _save_local(entries)
-        _feishu_write(entries)
     elif STORAGE_BACKEND == "ssh":
         remote = _read_remote()
         if remote is not None:
@@ -159,12 +199,23 @@ def save_kb(entries):
         _write_remote(entries)
     else:
         _save_local(entries)
+    
+    # 更新缓存
+    _kb_cache["entries"] = entries
+    _kb_cache["timestamp"] = time.time()
 
 
 def add_entry(entry):
     """添加一条（KBEntry 对象）"""
     entries = load_kb()
     entries.insert(0, entry)
+    
+    # 飞书增量添加
+    if STORAGE_BACKEND == "feishu":
+        record_id = _feishu_add_entry(entry)
+        if record_id:
+            entry._record_id = record_id
+    
     save_kb(entries)
     return entries
 
@@ -172,7 +223,14 @@ def add_entry(entry):
 def delete_entry(index):
     entries = load_kb()
     if 0 <= index < len(entries):
-        entries.pop(index)
+        deleted = entries.pop(index)
+        
+        # 飞书增量删除
+        if STORAGE_BACKEND == "feishu":
+            record_id = getattr(deleted, "_record_id", "")
+            if record_id:
+                _feishu_delete_entry(record_id)
+        
         save_kb(entries)
     return entries
 
@@ -180,7 +238,16 @@ def delete_entry(index):
 def update_entry(index, entry):
     entries = load_kb()
     if 0 <= index < len(entries):
+        # 保留原有record_id
+        old_record_id = getattr(entries[index], "_record_id", "")
+        
         entries[index] = entry
+        
+        # 飞书增量更新
+        if STORAGE_BACKEND == "feishu" and old_record_id:
+            _feishu_update_entry(old_record_id, entry)
+            entry._record_id = old_record_id
+        
         save_kb(entries)
     return entries
 
@@ -212,16 +279,24 @@ def _feishu_get_tenant_token():
     return get_tenant_token()
 
 
-def _feishu_request(method, path, body=None):
-    """发送飞书 API 请求"""
+def _feishu_request(method, path, body=None, table_id=None):
+    """发送飞书 API 请求
+    
+    Args:
+        method: HTTP方法
+        path: API路径
+        body: 请求体
+        table_id: 表格ID(不指定则使用当前表格)
+    """
     from urllib.request import urlopen, Request
     from urllib.error import URLError
 
     token = _feishu_get_tenant_token()
     if not token:
         return None
-
-    url = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{FEISHU_BITABLE_TOKEN}/tables/{FEISHU_TABLE_ID}{path}"
+    
+    use_table_id = table_id or _current_table_id
+    url = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{FEISHU_BITABLE_TOKEN}/tables/{use_table_id}{path}"
     headers = {
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",
@@ -233,6 +308,19 @@ def _feishu_request(method, path, body=None):
             return json.loads(resp.read().decode())
     except (URLError, OSError):
         return None
+
+
+def set_kb_table(script_type="TCL"):
+    """切换知识库表格
+    
+    Args:
+        script_type: "TCL" 或 "Python"
+    """
+    global _current_table_id
+    if script_type == "Python":
+        _current_table_id = FEISHU_PYTHON_TABLE_ID
+    else:
+        _current_table_id = FEISHU_TCL_TABLE_ID
 
 
 def _feishu_record_to_entry(record):
@@ -248,6 +336,7 @@ def _feishu_record_to_entry(record):
         added_by=_feishu_get_text(fields.get("提交人", "")),
         added_at=str(fields.get("添加时间", "")),
         hit_count=int(fields.get("命中次数", 0) or 0),
+        topo_type=_feishu_get_text(fields.get("拓扑类型", "")),
     )
 
 
@@ -263,7 +352,7 @@ def _feishu_get_text(val):
 
 def _feishu_entry_to_fields(entry):
     """KBEntry 转飞书字段"""
-    return {
+    fields = {
         "匹配模式": entry.pattern,
         "失败原因": entry.cause,
         "解决方法": entry.solution,
@@ -274,6 +363,10 @@ def _feishu_entry_to_fields(entry):
         "添加时间": entry.added_at,
         "命中次数": entry.hit_count,
     }
+    # 只在非空时添加新字段(兼容旧表)
+    if entry.topo_type:
+        fields["拓扑类型"] = entry.topo_type
+    return fields
 
 
 def _feishu_read():
@@ -326,8 +419,35 @@ def _feishu_write(entries):
 
 
 def _feishu_add_entry(entry):
-    """飞书添加单条记录"""
+    """飞书添加单条记录(增量)"""
     if not FEISHU_APP_ID or not FEISHU_BITABLE_TOKEN:
-        return
+        return None
+    
     body = {"fields": _feishu_entry_to_fields(entry)}
-    _feishu_request("POST", "/records", body)
+    result = _feishu_request("POST", "/records", body)
+    
+    if result and result.get("code") == 0:
+        # 返回新创建的record_id
+        data = result.get("data", {})
+        record = data.get("record", {})
+        return record.get("record_id")
+    return None
+
+
+def _feishu_delete_entry(record_id):
+    """飞书删除单条记录(增量)"""
+    if not FEISHU_APP_ID or not FEISHU_BITABLE_TOKEN:
+        return False
+    
+    result = _feishu_request("DELETE", f"/records/{record_id}")
+    return result and result.get("code") == 0
+
+
+def _feishu_update_entry(record_id, entry):
+    """飞书更新单条记录(增量)"""
+    if not FEISHU_APP_ID or not FEISHU_BITABLE_TOKEN:
+        return False
+    
+    body = {"fields": _feishu_entry_to_fields(entry)}
+    result = _feishu_request("PUT", f"/records/{record_id}", body)
+    return result and result.get("code") == 0

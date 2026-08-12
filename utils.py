@@ -8,10 +8,15 @@ def show_popup(result):
     """Windows 原生弹窗，强制置顶，非阻塞（在独立线程中弹出）"""
     def _popup():
         base_flags = 0x00001000 | 0x00040000 | 0x00010000
-        if result.lower() == "pass":
+        result_lower = result.lower()
+        if result_lower == "pass":
             title = "测试通过 ✓"
             msg = "脚本执行完毕!\n\n结果: PASS"
             flags = base_flags | 0x00000040
+        elif result_lower in ("undefined", "unsupported"):
+            title = "测试未执行"
+            msg = f"脚本执行完毕!\n\n结果: {result.upper()}"
+            flags = base_flags | 0x00000030
         else:
             title = "测试失败 ✗"
             msg = f"脚本执行完毕!\n\n结果: {result.upper()}"

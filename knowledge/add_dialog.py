@@ -1,5 +1,6 @@
 """添加知识库条目对话框（增强版：AI辅助填写 + 去重提醒）"""
 
+import json
 import re
 import threading
 import tkinter as tk
@@ -7,8 +8,36 @@ import tkinter.ttk as ttk
 from tkinter import messagebox
 
 from .. import theme
-from .models import KBEntry, CATEGORIES
+from .models import KBEntry, CATEGORIES, TOPO_TYPES
 from .storage import add_entry, load_kb
+from .matcher import infer_topo_type
+
+
+def _extract_json(text):
+    """从文本中提取JSON,支持markdown代码块"""
+    text = text.strip()
+    
+    # 尝试从markdown代码块提取
+    m = re.search(r'```(?:json)?\s*([\s\S]*?)\s*```', text)
+    if m:
+        text = m.group(1).strip()
+    
+    # 尝试直接解析
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        pass
+    
+    # 尝试找到第一个 { 和最后一个 }
+    start = text.find('{')
+    end = text.rfind('}')
+    if start != -1 and end != -1 and end > start:
+        try:
+            return json.loads(text[start:end+1])
+        except json.JSONDecodeError:
+            pass
+    
+    raise json.JSONDecodeError("无法从文本中提取有效JSON", text, 0)
 
 
 def show_add_dialog(parent, analysis=None, script_name="", ssh_user=""):
@@ -55,7 +84,7 @@ def show_add_dialog(parent, analysis=None, script_name="", ssh_user=""):
     # 所属 Step
     ttk.Label(container, text="所属 Step：").grid(row=row, column=0, sticky="nw", pady=3)
     step_var = tk.StringVar(value=auto_step)
-    ttk.Entry(container, textvariable=step_var, state="readonly").grid(
+    ttk.Entry(container, textvariable=step_var, font=("Consolas", 9)).grid(
         row=row, column=1, sticky="ew", pady=3, columnspan=2)
     row += 1
 
@@ -99,6 +128,37 @@ def show_add_dialog(parent, analysis=None, script_name="", ssh_user=""):
                  values=CATEGORIES, width=20, state="readonly").grid(
         row=row, column=1, sticky="w", pady=3)
     row += 1
+    
+    # 拓扑类型(自动推断)
+    inferred_topo = infer_topo_type(auto_script)
+    ttk.Label(container, text="拓扑类型：").grid(row=row, column=0, sticky="nw", pady=3)
+    topo_var = tk.StringVar(value=inferred_topo)
+    ttk.Combobox(container, textvariable=topo_var,
+                 values=TOPO_TYPES, width=20, state="readonly").grid(
+        row=row, column=1, sticky="w", pady=3)
+    ttk.Label(container, text=f"(已从脚本名自动推断)", 
+              foreground="#666666", font=("Segoe UI", 8)).grid(
+        row=row, column=2, sticky="w", padx=(4, 0))
+    row += 1
+    
+    # 辅助匹配条件(可选)
+    ttk.Label(container, text="辅助条件（可选）：").grid(row=row, column=0, sticky="nw", pady=3)
+    secondary_var = tk.StringVar()
+    ttk.Entry(container, textvariable=secondary_var, font=("Consolas", 9)).grid(
+        row=row, column=1, sticky="ew", pady=3, columnspan=2)
+    ttk.Label(container, text="", foreground="#666666", font=("Segoe UI", 8)).grid(
+        row=row+1, column=1, sticky="w", columnspan=2)
+    container.grid_rowconfigure(row+1, minsize=0)
+    row += 2
+    
+    # 排除条件(可选)
+    ttk.Label(container, text="排除条件（可选）：").grid(row=row, column=0, sticky="nw", pady=3)
+    exclude_var = tk.StringVar()
+    ttk.Entry(container, textvariable=exclude_var, font=("Consolas", 9)).grid(
+        row=row, column=1, sticky="ew", pady=3, columnspan=2)
+    ttk.Label(container, text="", foreground="#666666", font=("Segoe UI", 8)).grid(
+        row=row+1, column=1, sticky="w", columnspan=2)
+    row += 2
 
     # 提交人
     ttk.Label(container, text="提交人：").grid(row=row, column=0, sticky="nw", pady=3)
@@ -161,8 +221,8 @@ Step: {auto_step}
                 content = resp.choices[0].message.content.strip()
 
                 import json
-                # 尝试解析JSON
-                data = json.loads(content)
+                # 尝试解析JSON(支持markdown代码块)
+                data = _extract_json(content)
 
                 def _apply():
                     if data.get("pattern"):
@@ -234,6 +294,9 @@ Step: {auto_step}
             script_name=auto_script,
             step_info=step_var.get(),
             added_by=user_var.get().strip(),
+            topo_type=topo_var.get(),
+            secondary_patterns=_parse_patterns(secondary_var.get().strip()),
+            exclude_patterns=_parse_patterns(exclude_var.get().strip()),
         )
         add_entry(entry)
         messagebox.showinfo("成功", "已添加到知识库", parent=win)
@@ -243,3 +306,13 @@ Step: {auto_step}
     ai_btn.pack(side="left")
     ttk.Button(btn_frame, text="保存", style="Accent.TButton", command=_save).pack(side="left", padx=8)
     ttk.Button(btn_frame, text="取消", command=win.destroy).pack(side="left", padx=4)
+
+
+def _parse_patterns(text):
+    """解析多条件输入,支持逗号或分号分隔"""
+    if not text:
+        return []
+    
+    # 支持逗号、分号、换行分隔
+    parts = re.split(r'[,;\n]+', text)
+    return [p.strip() for p in parts if p.strip()]

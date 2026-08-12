@@ -12,8 +12,6 @@ from .search_bar import SearchBar
 from .source_viewer import SourceViewer
 from ..knowledge import match_knowledge, set_ssh_info as kb_set_ssh_info
 from ..knowledge.add_dialog import show_add_dialog
-from ..knowledge.manager_dialog import show_manager_dialog
-from ..knowledge.importer import import_from_file as kb_import
 from .highlighter import configure_tags as hl_configure_tags, highlight_text
 from .config_extractor import extract_configs_by_step, format_steps_for_display
 from .ai_chat import AiChatTab
@@ -30,16 +28,20 @@ class AnalysisDialog:
         self.log_file = f"{self.monitor_dir}/{script_name}.txt"
         self._analysis = None
         self._raw_text = ""
+        self._closed = False
+        self._analysis_generation = 0
 
         self.top = tk.Toplevel(parent)
         self.top.title(f"失败分析 — {script_name}")
         self.top.geometry("1000x700")
+        self.top.protocol("WM_DELETE_WINDOW", self._close)
+        self.top.bind("<Destroy>", self._on_destroy, add="+")
         theme.apply(self.top)
 
         self._build_ui()
         # 设置知识库的 SSH 连接信息（用于远程读写）
         kb_set_ssh_info(self.host, self.user, self.password)
-        threading.Thread(target=self._do_analyze, daemon=True).start()
+        self._start_analysis()
 
     def _build_ui(self):
         container = ttk.Frame(self.top, padding=10)
@@ -63,9 +65,7 @@ class AnalysisDialog:
         btn_frame.pack(side="bottom", fill="x", pady=(8, 0))
         ttk.Button(btn_frame, text="重新分析", command=self._reanalyze).pack(side="left")
         ttk.Button(btn_frame, text="添加到知识库", command=self._add_to_kb).pack(side="left", padx=6)
-        ttk.Button(btn_frame, text="管理知识库", command=self._manage_kb).pack(side="left", padx=6)
-        ttk.Button(btn_frame, text="导入知识库", command=self._import_kb).pack(side="left", padx=6)
-        ttk.Button(btn_frame, text="关闭", command=self.top.destroy).pack(side="right")
+        ttk.Button(btn_frame, text="关闭", command=self._close).pack(side="right")
 
         # ---- 主体：左右分割（左=文件列表，右=分析内容）----
         main_paned = ttk.PanedWindow(container, orient=tk.HORIZONTAL)
@@ -189,8 +189,12 @@ class AnalysisDialog:
         )
         self.nb.add(self.ai_chat, text="  AI 分析  ")
 
-        # Ctrl+F 绑定
+        # 监听标签页切换,在切换到AI分析标签时加载历史对话
+        self.nb.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+
+        # 快捷键只绑定当前分析窗口,随Toplevel销毁自动失效。
         self.top.bind("<Control-f>", lambda e: self._handle_ctrl_f())
+        self.top.bind("<Control-s>", lambda e: self._handle_ctrl_s())
 
         main_paned.add(right_frame, weight=3)
 
@@ -211,10 +215,14 @@ class AnalysisDialog:
                 f"ls -t {self.monitor_dir}/*.txt 2>/dev/null")
             output = stdout.read().decode("utf-8", errors="replace")
             files = [os.path.basename(f.strip()) for f in output.splitlines() if f.strip()]
-            self.top.after(0, lambda: self._populate_file_list(files))
-        except Exception as e:
-            err = str(e)
-            self.top.after(0, lambda: self._populate_file_list([f"(加载失败: {err})"]))
+            self._safe_after(lambda: self._populate_file_list(files))
+        except Exception as exc:
+            error = str(exc)
+            self._safe_after(
+                lambda msg=error: self._populate_file_list(
+                    [f"(加载失败: {msg})"]
+                )
+            )
 
     def _populate_file_list(self, files):
         self._all_files = files  # 保存全量
@@ -248,31 +256,85 @@ class AnalysisDialog:
             self.source_viewer.script_name = script_name
             self.source_viewer.reload()
         self.status_var.set("● 正在下载并分析日志...")
-        threading.Thread(target=self._do_analyze, daemon=True).start()
+        self._start_analysis()
 
-    # ---- 分析逻辑 ----
-
-    # ---- 分析逻辑 ----
-
-    def _do_analyze(self):
+    def _on_tab_changed(self, event):
+        """标签页切换事件处理"""
         try:
-            # 第一步：下载日志（这是最快的，先把日志显示出来）
+            current_tab = self.nb.index(self.nb.select())
+            # AI分析标签是第5个(index=4)
+            if current_tab == 4 and not self.ai_chat._history_loaded:
+                self.ai_chat._load_chat_history()
+                self.ai_chat._history_loaded = True
+        except Exception:
+            pass
+
+    # ---- 分析逻辑 ----
+
+    # ---- 分析逻辑 ----
+
+    def _start_analysis(self):
+        """启动一代分析任务,旧任务完成后不会覆盖当前脚本。"""
+        if self._closed:
+            return
+        self._analysis_generation += 1
+        generation = self._analysis_generation
+        script_name = self.script_name
+        log_file = self.log_file
+        threading.Thread(
+            target=self._do_analyze,
+            args=(generation, script_name, log_file),
+            daemon=True,
+        ).start()
+
+    def _do_analyze(self, generation, script_name, log_file):
+        try:
+            # 第一步:下载日志并优先显示。
             from .analyzer import ssh_read_file
             raw_text = ssh_read_file(
-                self.host, self.user, self.password, self.log_file)
-            self._raw_text = raw_text
-            # 立即渲染完整日志并切到该标签页
-            self.top.after(0, lambda: self._render_log_first(raw_text))
+                self.host, self.user, self.password, log_file
+            )
+            self._safe_after(
+                lambda: self._deliver_log(generation, raw_text)
+            )
 
-            # 第二步：跑分析（耗时操作）
+            # 第二步:根据任务对应的脚本类型切换知识库表格。
+            from ..knowledge.matcher import infer_script_type
+            from ..knowledge.storage import set_kb_table
+            set_kb_table(infer_script_type(script_name))
+
+            # 第三步:执行分析。
             from .analyzer import analyze
-            analysis = analyze(raw_text, script_name=self.script_name)
-            self._analysis = analysis
-            self.top.after(0, lambda: self._render_analysis(analysis, raw_text))
-        except Exception as e:
-            err = str(e)
-            self.top.after(0, lambda: self._show_error(f"读取/分析失败: {err}"))
+            analysis = analyze(raw_text, script_name=script_name)
+            self._safe_after(
+                lambda: self._deliver_analysis(
+                    generation, analysis, raw_text
+                )
+            )
+        except Exception as exc:
+            error = str(exc)
+            self._safe_after(
+                lambda msg=error: self._deliver_error(generation, msg)
+            )
+
+    def _is_current_generation(self, generation):
+        return not self._closed and generation == self._analysis_generation
+
+    def _deliver_log(self, generation, raw_text):
+        if not self._is_current_generation(generation):
             return
+        self._raw_text = raw_text
+        self._render_log_first(raw_text)
+
+    def _deliver_analysis(self, generation, analysis, raw_text):
+        if not self._is_current_generation(generation):
+            return
+        self._analysis = analysis
+        self._render_analysis(analysis, raw_text)
+
+    def _deliver_error(self, generation, error):
+        if self._is_current_generation(generation):
+            self._show_error(f"读取/分析失败: {error}")
 
     def _render_log_first(self, raw_text):
         """先把完整日志显示出来，让用户能立即查看"""
@@ -397,10 +459,16 @@ class AnalysisDialog:
 
     def _reanalyze(self):
         self.status_var.set("● 正在重新分析...")
-        threading.Thread(target=self._do_analyze, daemon=True).start()
+        self._start_analysis()
 
     def _add_to_kb(self):
         """弹出增强版添加知识库对话框"""
+        # 根据脚本类型切换知识库表格
+        from ..knowledge.matcher import infer_script_type
+        from ..knowledge.storage import set_kb_table
+        script_type = infer_script_type(self.script_name)
+        set_kb_table(script_type)
+        
         show_add_dialog(self.top, analysis=self._analysis,
                         script_name=self.script_name, ssh_user=self.user)
 
@@ -425,14 +493,6 @@ class AnalysisDialog:
                     break
         show_add_dialog(self.top, analysis=single_analysis,
                         script_name=self.script_name, ssh_user=self.user)
-
-    def _manage_kb(self):
-        """打开知识库管理窗口"""
-        show_manager_dialog(self.top)
-
-    def _import_kb(self):
-        """从文件导入知识库"""
-        kb_import(self.top)
 
     def _render_configs(self, raw_text):
         """提取并渲染按 Step 分组的配置命令"""
@@ -483,15 +543,76 @@ class AnalysisDialog:
 
     # ---- 工具方法 ----
 
+    def _safe_after(self, callback):
+        """从后台线程安全请求UI更新,窗口关闭后直接丢弃。"""
+        if self._closed:
+            return
+        try:
+            self.top.after(0, lambda: self._run_if_open(callback))
+        except (tk.TclError, RuntimeError):
+            pass
+
+    def _run_if_open(self, callback):
+        if self._closed:
+            return
+        try:
+            callback()
+        except tk.TclError:
+            self._dispose()
+
+    def _dispose(self):
+        """使异步结果失效并取消子组件回调,可重复调用。"""
+        if self._closed:
+            return
+        self._closed = True
+        self._analysis_generation += 1
+        try:
+            self.search_bar.dispose()
+        except (tk.TclError, AttributeError):
+            pass
+        try:
+            if self.source_viewer:
+                self.source_viewer.dispose()
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _on_destroy(self, event):
+        if event.widget is self.top:
+            self._dispose()
+
+    def _close(self):
+        self._dispose()
+        try:
+            self.top.destroy()
+        except tk.TclError:
+            pass
+
     def _handle_ctrl_f(self):
-        """根据当前标签页切换对应的搜索框"""
-        current_tab = self.nb.index(self.nb.select())
-        if current_tab == 1:  # 完整日志
-            self.search_bar.toggle()
-        elif current_tab == 2 and self.source_viewer:  # 脚本源码
-            self.source_viewer.search_bar.toggle()
+        """根据当前标签页切换对应的搜索框。"""
+        if self._closed:
+            return
+        try:
+            current_tab = self.nb.index(self.nb.select())
+            if current_tab == 1:
+                self.search_bar.toggle()
+            elif current_tab == 2 and self.source_viewer:
+                self.source_viewer.search_bar.toggle()
+        except tk.TclError:
+            self._dispose()
+
+    def _handle_ctrl_s(self):
+        """仅在源码标签页保存当前编辑内容。"""
+        if self._closed or not self.source_viewer:
+            return
+        try:
+            if self.nb.index(self.nb.select()) == 2:
+                self.source_viewer._save_file()
+        except tk.TclError:
+            self._dispose()
 
     def _show_error(self, msg):
+        if self._closed:
+            return
         self.status_var.set("✗ 分析失败")
         messagebox.showerror("分析失败", msg, parent=self.top)
 

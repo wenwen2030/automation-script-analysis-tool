@@ -2,6 +2,7 @@
 
 import time
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import tkinter as tk
 import tkinter.ttk as ttk
 from tkinter import messagebox
@@ -13,6 +14,7 @@ from ..config import MAX_RETRY
 from ..core.monitor import monitor
 from .ssh_terminal import SshTerminal, SshTerminalContainer
 from ..utils import show_popup
+from ..ssh_utils import get_ssh_client
 
 
 class BatchControlPanel:
@@ -119,7 +121,7 @@ class BatchControlPanel:
         left_paned = ttk.PanedWindow(main_paned, orient=tk.VERTICAL)
 
         # 左上：待执行脚本列表
-        list_frame = ttk.LabelFrame(left_paned, text="  待执行脚本（可实时增删）  ", padding=8)
+        list_frame = ttk.LabelFrame(left_paned, text="  待执行脚本（可拖拽排序）  ", padding=8)
 
         lb_frame = ttk.Frame(list_frame)
         lb_frame.pack(fill="both", expand=True)
@@ -137,6 +139,12 @@ class BatchControlPanel:
 
         for s in initial_scripts:
             self.script_listbox.insert(tk.END, s)
+
+        # 绑定拖拽事件
+        self.script_listbox.bind("<Button-1>", self._on_drag_start)
+        self.script_listbox.bind("<B1-Motion>", self._on_drag_motion)
+        self.script_listbox.bind("<ButtonRelease-1>", self._on_drag_release)
+        self._drag_data = {"y": 0, "index": None, "dragging": False}
 
         input_frame = ttk.Frame(list_frame)
         input_frame.pack(fill="x", pady=(8, 3))
@@ -174,11 +182,12 @@ class BatchControlPanel:
         self.result_tree.heading("result", text="结果")
         self.result_tree.heading("duration", text="耗时")
         self.result_tree.column("script", width=180, minwidth=100)
-        self.result_tree.column("result", width=70, minwidth=50, anchor="center")
+        self.result_tree.column("result", width=95, minwidth=80, anchor="center")
         self.result_tree.column("duration", width=70, minwidth=50, anchor="center")
 
         self.result_tree.tag_configure("pass", foreground="#1aaa55")
         self.result_tree.tag_configure("fail", foreground="#e53935")
+        self.result_tree.tag_configure("unsupported", foreground="#d9822b")
         self.result_tree.tag_configure("running", foreground="#0078d4")
         self.result_tree.tag_configure("stopped", foreground="#888888")
 
@@ -199,7 +208,9 @@ class BatchControlPanel:
         # Delete 键删除选中结果
         self.result_tree.bind("<Delete>", lambda e: self._delete_selected_results())
 
-        self.stats_var = tk.StringVar(value="PASS: 0    FAIL: 0    总计: 0")
+        self.stats_var = tk.StringVar(
+            value="PASS: 0    FAIL: 0    UNSUPPORTED: 0    总计: 0"
+        )
         stats_frame = ttk.Frame(result_frame)
         stats_frame.pack(pady=(8, 0), fill="x")
         ttk.Label(stats_frame, textvariable=self.stats_var,
@@ -266,6 +277,7 @@ class BatchControlPanel:
         # tag_configure 必须在 theme apply 之后，否则会被主题覆盖
         self.result_tree.tag_configure("pass", foreground="#1aaa55")
         self.result_tree.tag_configure("fail", foreground="#e53935")
+        self.result_tree.tag_configure("unsupported", foreground="#d9822b")
         self.result_tree.tag_configure("running", foreground="#0078d4")
         self.result_tree.tag_configure("stopped", foreground="#888888")
 
@@ -393,6 +405,71 @@ class BatchControlPanel:
             self.script_listbox.insert(idx + 1, text)
             self.script_listbox.selection_set(idx + 1)
 
+    def _on_drag_start(self, event):
+        """开始拖拽"""
+        clicked_index = self.script_listbox.nearest(event.y)
+        
+        # 只有点击在有效项上才启动拖拽
+        if 0 <= clicked_index < self.script_listbox.size():
+            self._drag_data["index"] = clicked_index
+            self._drag_data["y"] = event.y
+            self._drag_data["dragging"] = False  # 还没开始真正拖拽
+        else:
+            self._drag_data["index"] = None
+
+    def _on_drag_motion(self, event):
+        """拖拽中 - 提供视觉反馈"""
+        if self._drag_data["index"] is None:
+            return
+        
+        # 判断是否真的在拖拽(移动距离>5像素才算拖拽,避免误触)
+        if not self._drag_data["dragging"]:
+            if abs(event.y - self._drag_data["y"]) > 5:
+                self._drag_data["dragging"] = True
+        
+        if self._drag_data["dragging"]:
+            # 改变鼠标样式
+            self.script_listbox.config(cursor="hand2")
+            
+            # 高亮当前悬停位置
+            hover_index = self.script_listbox.nearest(event.y)
+            if 0 <= hover_index < self.script_listbox.size():
+                # 清除之前的选择,高亮当前项
+                self.script_listbox.selection_clear(0, tk.END)
+                self.script_listbox.selection_set(hover_index)
+
+    def _on_drag_release(self, event):
+        """拖拽释放"""
+        if self._drag_data["index"] is None:
+            return
+        
+        # 只有真正拖拽了才执行移动
+        if self._drag_data["dragging"]:
+            try:
+                new_index = self.script_listbox.nearest(event.y)
+                old_index = self._drag_data["index"]
+                
+                # 边界检查: 确保new_index在有效范围内
+                if 0 <= new_index < self.script_listbox.size() and new_index != old_index:
+                    # 移动项目
+                    text = self.script_listbox.get(old_index)
+                    self.script_listbox.delete(old_index)
+                    self.script_listbox.insert(new_index, text)
+                    self.script_listbox.selection_set(new_index)
+                    
+                    # 记录日志,让用户知道发生了什么
+                    self.log(f"脚本 '{text}' 已从位置 {old_index+1} 移动到 {new_index+1}", "info")
+            except tk.TclError:
+                # 窗口关闭时可能抛出TclError,忽略
+                pass
+        
+        # 重置
+        self._drag_data = {"y": 0, "index": None, "dragging": False}
+        try:
+            self.script_listbox.config(cursor="")
+        except tk.TclError:
+            pass
+
     # ---- 执行控制 ----
 
     def _start(self):
@@ -406,6 +483,8 @@ class BatchControlPanel:
         self._poll_worker()
 
     def _stop(self):
+        if not messagebox.askyesno("确认停止", "将终止脚本并恢复交换机配置，确定吗？"):
+            return
         self.stop_event.set()
         self.status_var.set("○ 正在停止...")
         self.stop_btn.config(state=tk.DISABLED)
@@ -439,17 +518,14 @@ class BatchControlPanel:
             self.log("未配置 DUT 设备，跳过交换机配置恢复")
             return
 
-        for dev in self.dut_devices:
+        def _restore_one(dev):
+            """恢复单台设备配置，返回 (label, ok: bool)。"""
             role = dev.get("role", "DUT")
             ip = dev.get("ip", "")
-            if not ip:
-                continue
+            label = f"{role}({ip})"
             try:
                 self.log(f"正在连接 {role}({ip}) 恢复配置...", "highlight")
-                dut_client = paramiko.SSHClient()
-                dut_client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-                dut_client.connect(ip, username=self.dut_user, password=self.dut_pass, timeout=15,
-                                   look_for_keys=False, allow_agent=False)
+                dut_client = get_ssh_client(ip, self.dut_user, self.dut_pass, timeout=15)
                 shell = dut_client.invoke_shell(width=200, height=50)
                 time.sleep(1)
                 if shell.recv_ready():
@@ -460,19 +536,72 @@ class BatchControlPanel:
                 shell.send("load override /cftmp/pica_startup.boot\n")
                 time.sleep(5)
                 shell.send("commit\n")
-                time.sleep(10)
 
+                # 轮询等待 commit 完成并检查结果
                 output = b""
+                deadline = time.time() + 30
+                commit_ok = False
+                while time.time() < deadline:
+                    if shell.recv_ready():
+                        output += shell.recv(65535)
+                    output_str = output.decode('utf-8', errors='replace')
+                    if "Commit OK" in output_str:
+                        commit_ok = True
+                        break
+                    if "Error" in output_str or "Failed" in output_str:
+                        break
+                    time.sleep(1)
+
+                # 兜底读取剩余输出
+                time.sleep(1)
                 while shell.recv_ready():
                     output += shell.recv(65535)
-                self.log(f"{role}({ip}) 输出: {output.decode('utf-8', errors='replace')}")
+                output_str = output.decode('utf-8', errors='replace')
+                self.log(f"{label} 输出: {output_str}")
+
+                if commit_ok:
+                    self.log(f"{label} 配置已恢复 \u2713", "success")
+                else:
+                    self.log(f"{label} commit 可能失败，请手动检查!", "error")
 
                 shell.send("exit\n")
                 time.sleep(1)
-                dut_client.close()
-                self.log(f"{role}({ip}) 配置已恢复", "success")
+                # 连接由 ssh_utils 连接池管理，不手动关闭
+                return label, commit_ok
             except Exception as e:
-                self.log(f"{role}({ip}) 配置恢复失败: {e}", "error")
+                self.log(f"{label} 配置恢复失败: {e}", "error")
+                return label, False
+
+        # 过滤掉没有 ip 的设备
+        valid_devices = [d for d in self.dut_devices if d.get("ip", "")]
+        ok_list = []
+        fail_list = []
+
+        if len(valid_devices) <= 1:
+            # 单设备直接串行，避免线程池开销
+            for dev in valid_devices:
+                label, ok = _restore_one(dev)
+                (ok_list if ok else fail_list).append(label)
+        else:
+            self.log(f"正在并行恢复 {len(valid_devices)} 台设备...", "highlight")
+            with ThreadPoolExecutor(max_workers=len(valid_devices)) as executor:
+                futures = {executor.submit(_restore_one, d): d for d in valid_devices}
+                for future in as_completed(futures):
+                    label, ok = future.result()
+                    (ok_list if ok else fail_list).append(label)
+
+        # 弹窗汇总配置恢复结果
+        if ok_list or fail_list:
+            parts = []
+            if ok_list:
+                parts.append(f"已恢复: {'、'.join(ok_list)}")
+            if fail_list:
+                parts.append(f"失败: {'、'.join(fail_list)}")
+            msg = "\n".join(parts)
+            if fail_list:
+                self.root.after(0, lambda m=msg: messagebox.showwarning("配置恢复结果", m))
+            else:
+                self.root.after(0, lambda m=msg: messagebox.showinfo("配置恢复结果", m))
 
     def _poll_worker(self):
         if self.worker_thread and self.worker_thread.is_alive():
@@ -508,16 +637,24 @@ class BatchControlPanel:
         self.log(f"\n{'='*50}", "highlight")
         self.log("批量执行汇总", "highlight")
         self.log(f"{'='*50}", "highlight")
-        pass_count = fail_count = 0
+        pass_count = unsupported_count = other_count = 0
         for i, (name, result, attempts) in enumerate(self.summary, 1):
-            tag = "success" if result == "PASS" else "error"
-            self.log(f"  {i}. {name:<30} {result:<8} (第{attempts}次)", tag)
             if result == "PASS":
+                tag = "success"
                 pass_count += 1
+            elif result == "UNSUPPORTED":
+                tag = "highlight"
+                unsupported_count += 1
             else:
-                fail_count += 1
+                tag = "error"
+                other_count += 1
+            self.log(f"  {i}. {name:<30} {result:<12} (第{attempts}次)", tag)
         self.log(f"{'='*50}", "highlight")
-        self.log(f"总计: {len(self.summary)} 个脚本，PASS: {pass_count}，其他: {fail_count}", "highlight")
+        self.log(
+            f"总计: {len(self.summary)} 个脚本，PASS: {pass_count}，"
+            f"UNSUPPORTED: {unsupported_count}，其他: {other_count}",
+            "highlight",
+        )
 
     # ---- 结果面板 ----
 
@@ -558,10 +695,18 @@ class BatchControlPanel:
                 mins, secs = divmod(elapsed, 60)
                 hours, mins = divmod(mins, 60)
                 time_str = f"{hours}:{mins:02d}:{secs:02d}" if hours > 0 else f"{mins}:{secs:02d}"
-                tag = "pass" if result_text.upper() == "PASS" else "fail" if result_text.upper() in ("FAIL", "ERRSCRIPT", "UNDEFINED") else "stopped"
+                result_upper = result_text.upper()
+                if result_upper == "PASS":
+                    tag = "pass"
+                elif result_upper == "UNSUPPORTED":
+                    tag = "unsupported"
+                elif result_upper in ("FAIL", "ERRSCRIPT", "UNDEFINED"):
+                    tag = "fail"
+                else:
+                    tag = "stopped"
                 self.result_tree.item(self.running_item_id, values=(
                     self.result_tree.set(self.running_item_id, "script"),
-                    result_text.upper(), time_str
+                    result_upper, time_str
                 ), tags=(tag,))
                 self.running_item_id = None
                 self.current_start_time = None
@@ -584,14 +729,22 @@ class BatchControlPanel:
             pass
 
     def _update_stats(self):
-        pass_count = fail_count = total = 0
+        pass_count = fail_count = unsupported_count = total = 0
         for item_id in self.result_tree.get_children():
             result = self.result_tree.set(item_id, "result")
             if result == "PASS":
-                pass_count += 1; total += 1
+                pass_count += 1
+                total += 1
+            elif result == "UNSUPPORTED":
+                unsupported_count += 1
+                total += 1
             elif result in ("FAIL", "ERRSCRIPT", "UNKNOWN", "中断", "UNDEFINED"):
-                fail_count += 1; total += 1
-        self.stats_var.set(f"PASS: {pass_count}    FAIL: {fail_count}    总计: {total}")
+                fail_count += 1
+                total += 1
+        self.stats_var.set(
+            f"PASS: {pass_count}    FAIL: {fail_count}    "
+            f"UNSUPPORTED: {unsupported_count}    总计: {total}"
+        )
 
     def _clear_results(self):
         """清空执行结果"""
@@ -619,7 +772,11 @@ class BatchControlPanel:
         import re as _re
         import time as _time
 
-        FINISH_RE = _re.compile(r"script finished:\s*(pass|fail|errScript\w+|undefined|errDeviceDied)", _re.IGNORECASE)
+        FINISH_RE = _re.compile(
+            r"script finished:\s*"
+            r"(pass|fail|unsupported|undefined|errScript\w+|errDeviceDied)",
+            _re.IGNORECASE,
+        )
         TITLE_RE = _re.compile(r"script title:\s*\"(.+?)\"", _re.IGNORECASE)
         MAINTAINER_RE = _re.compile(r"sMaintainer.*?=\s*(.+)", _re.IGNORECASE)
         TIME_RE = _re.compile(r"^(\d{2}:\d{2}:\d{2})\s", _re.MULTILINE)
@@ -768,10 +925,19 @@ class BatchControlPanel:
             sftp.close()
             client2.close()
 
-            pass_count = sum(1 for r in results if r["status"].lower() == "pass")
-            fail_count = len(results) - pass_count
+            pass_count = sum(
+                1 for r in results if r["status"].lower() == "pass"
+            )
+            unsupported_count = sum(
+                1 for r in results if r["status"].lower() == "unsupported"
+            )
+            other_count = len(results) - pass_count - unsupported_count
             self.log(f"汇总报告已生成: {remote_path}", "success")
-            self.log(f"总计 {len(results)} 个脚本, PASS: {pass_count}, FAIL/其他: {fail_count}", "highlight")
+            self.log(
+                f"总计 {len(results)} 个脚本, PASS: {pass_count}, "
+                f"UNSUPPORTED: {unsupported_count}, FAIL/其他: {other_count}",
+                "highlight",
+            )
 
         except Exception as e:
             self.log(f"生成汇总报告失败: {e}", "error")
@@ -842,10 +1008,13 @@ class BatchControlPanel:
                                         host=self.host, user=self.user,
                                         password=self.password, monitor_dir=self.monitor_dir)
                     break
-                elif result.lower() == "undefined":
-                    # undefined 表示脚本已正常结束但结果未定义，不需要重试
+                elif result.lower() in ("undefined", "unsupported"):
+                    # 正常结束但未执行测试,不需要重试或恢复环境
                     final_result = result
-                    self.log(f"  结果: UNDEFINED，跳过重试", "error")
+                    self.log(
+                        f"  结果: {result.upper()}，跳过重试",
+                        "highlight",
+                    )
                     if self.popup_enabled:
                         show_popup(result)
                     break
@@ -986,9 +1155,17 @@ class BatchControlPanel:
                 results = _json.load(f)
             print(f"[load_results] loaded {len(results)} items")
             for r in results:
-                tag = "pass" if r["result"] == "PASS" else "fail" if r["result"] in ("FAIL", "ERRSCR", "ERRSCRIPT", "STALL") else "stopped"
+                result = r["result"]
+                if result == "PASS":
+                    tag = "pass"
+                elif result == "UNSUPPORTED":
+                    tag = "unsupported"
+                elif result in ("FAIL", "ERRSCR", "ERRSCRIPT", "STALL"):
+                    tag = "fail"
+                else:
+                    tag = "stopped"
                 self.result_tree.insert("", "end",
-                                        values=(r["script"], r["result"], r["duration"]),
+                                        values=(r["script"], result, r["duration"]),
                                         tags=(tag,))
             self._update_stats()
         except Exception as e:

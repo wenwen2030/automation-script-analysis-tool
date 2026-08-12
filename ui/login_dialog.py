@@ -432,9 +432,10 @@ def show_login(initial_scripts=None):
 
     dlg = LoginDialog(root, initial_scripts=initial_scripts)
 
-    # 启动后台版本检查
+    # 启动后台版本检查(延迟100ms,确保主循环已启动)
+    # 注意: 必须用root.after(),不能用dlg.top.after(),因为after()必须在创建窗口的线程中调用
     from ..integrations.updater import check_update
-    check_update(dlg.top)
+    root.after(100, lambda: check_update(dlg.top, root))
 
     root.wait_window(dlg.top)
     result = dlg.result

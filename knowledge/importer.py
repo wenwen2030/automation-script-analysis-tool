@@ -48,19 +48,17 @@ def import_from_file(parent_window=None):
         messagebox.showinfo("导入结果", "文件中没有有效条目", parent=parent_window)
         return 0
 
-    # 合并到现有知识库
+    # 合并到现有知识库(增量添加)
     existing = load_kb()
     existing_keys = {(e.pattern, e.cause) for e in existing}
     added = 0
     for entry in new_entries:
         key = (entry.pattern, entry.cause)
         if key not in existing_keys:
-            existing.insert(0, entry)
+            # 使用add_entry而非直接修改existing,确保飞书同步
+            add_entry(entry)
             existing_keys.add(key)
             added += 1
-
-    if added > 0:
-        save_kb(existing)
 
     messagebox.showinfo("导入完成",
                         f"共解析 {len(new_entries)} 条，新增 {added} 条（跳过 {len(new_entries)-added} 条重复）",

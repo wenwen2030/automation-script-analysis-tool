@@ -9,5 +9,12 @@ login_settings.json
 ssh_terminal_settings.json
 analysis_history.json
 
+# 敏感配置文件(包含密码/API Key)
+config_secrets.json
+
 # 嵌套误生成目录
 monitor_tool/
+
+# AI 分析聊天记录(含设备日志与密码) 与运行时缓存
+chat_histories/
+.update_cache
