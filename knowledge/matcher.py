@@ -21,7 +21,8 @@ _FUZZY_STOPWORDS = {
 }
 
 
-def match_knowledge(text, script_name="", step_info="", fail_contexts=None):
+def match_knowledge(text, script_name="", step_info="", fail_contexts=None,
+                    same_script_first=True):
     """匹配失败日志，返回命中的条目列表（按加权分数降序）
 
     Args:
@@ -30,6 +31,8 @@ def match_knowledge(text, script_name="", step_info="", fail_contexts=None):
         step_info: 当前Step信息（用于加权匹配）
         fail_contexts: analyzer 提取的失败上下文列表, 每项含 line/expected/got/step/phenomenon;
             用于构造"失败签名"查询, 提升模糊检索质量
+        same_script_first: 为 True 时优先返回与当前脚本名相同的条目；
+            若当前脚本无同名条目，则兜底返回全量候选（其他脚本的相似条目）
 
     返回条目列表, 每条带运行时属性:
         _match_type: "pattern"（规则层命中）或 "fuzzy"（模糊候选, 需人工确认）
@@ -93,7 +96,17 @@ def match_knowledge(text, script_name="", step_info="", fail_contexts=None):
     if matched:
         batch_increment_hits(matched)
 
-    return matched + fuzzy
+    result = matched + fuzzy
+
+    # 同脚本优先：有同脚本条目时只返回同脚本；没有则兜底全量候选
+    if same_script_first and script_name:
+        target = script_name.strip().lower()
+        same = [e for e in result
+                if (e.script_name or "").strip().lower() == target]
+        if same:
+            return same
+
+    return result
 
 
 def _build_query_text(text, fail_contexts, script_name, step_info):

@@ -129,7 +129,7 @@ KB_REMOTE_PASS = get_secret("KB_REMOTE_PASS", "pica8")
 KB_REMOTE_DIR = "/home/pica8/Log/Ableson.Niu/knowledge_base"
 
 # 版本信息
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.2.1"
 GITHUB_REPO = "wenwen2030/automation-script-analysis-tool"
 
 

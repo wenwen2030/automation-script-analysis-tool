@@ -54,3 +54,32 @@ def test_step_weighting(monkeypatch):
     res = matcher.match_knowledge("some log demo fail", script_name="Demo_01_01",
                                   step_info="Step 5: send packets")
     assert res and res[0].cause == "c1"
+
+
+def test_same_script_first_only_same_script(monkeypatch):
+    _patch_kb(monkeypatch, _entries())
+    log = ("Fail: {pica8CheckText <default/- vs default> Failed}\n"
+           "数据中心的设备，现在buffer默认是入端口丢包")
+    res = matcher.match_knowledge(log, script_name="QueueBuffer_02_02")
+    assert res
+    assert all((e.script_name or "").strip().lower() == "queuebuffer_02_02"
+               for e in res)
+
+
+def test_same_script_first_fallback_to_other_script(monkeypatch):
+    _patch_kb(monkeypatch, _entries())
+    res = matcher.match_knowledge(
+        "pica8CheckText.*Failed, the result is not expected as below",
+        script_name="Other_01_01")
+    # 当前脚本无同名条目 → 兜底返回其他脚本候选（PBR_01_14 pattern 命中）
+    assert res
+    assert any(e.script_name == "PBR_01_14" for e in res)
+
+
+def test_same_script_first_disabled_keeps_cross_script(monkeypatch):
+    _patch_kb(monkeypatch, _entries())
+    res = matcher.match_knowledge(
+        "pica8CheckText.*Failed, the result is not expected as below",
+        script_name="Other_01_01", same_script_first=False)
+    assert res
+    assert any(e.script_name == "PBR_01_14" for e in res)

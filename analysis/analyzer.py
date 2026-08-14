@@ -210,6 +210,28 @@ def find_step_before_line(text, fail_line_no):
     return None
 
 
+def find_step_desc_in_script(script_path, step_no):
+    """在脚本源码中查找指定 Step 的描述（日志里缺失时兜底）
+
+    脚本源码里 Step 通常写作: pInfo "::Step 2  Port1 send the packets..."
+    返回描述文本；找不到返回空字符串。
+    """
+    if not script_path or not step_no:
+        return ""
+    try:
+        with open(script_path, "r", encoding="utf-8", errors="replace") as f:
+            src = f.read()
+    except Exception:
+        return ""
+    target = str(step_no).strip()
+    for m in STEP_RE.finditer(src):
+        if (m.group(1) or "").strip() == target:
+            desc = (m.group(2) or "").strip()
+            if desc:
+                return desc
+    return ""
+
+
 def extract_fail_phenomenon(text, fail_line_no, lines_around=15):
     """提取 fail 处的现象描述（含 Expected/Got 完整日志）"""
     lines = text.splitlines()
@@ -343,6 +365,9 @@ def analyze(text, script_name=None, search_dir=None):
         snippet = "\n".join(l for _, l in ctx)
         exp, got = extract_expected_got(snippet)
         step = find_step_before_line(text, line_no)
+        if step and not (step.get("step_desc") or "").strip() and script_path:
+            step["step_desc"] = find_step_desc_in_script(
+                script_path, step["step_no"])
         phenomenon = extract_fail_phenomenon(text, line_no)
         packet = None
         if step and script_path:
@@ -411,11 +436,15 @@ def analyze(text, script_name=None, search_dir=None):
         parts.append("可能根因:\n  - " + "\n  - ".join(hints))
     if kb_matches:
         parts.append("已知问题（知识库匹配）:")
+        cur_script = (script_name or "").strip().lower()
         for km in kb_matches:
             cause = km.cause if hasattr(km, "cause") else km.get("cause", "")
             solution = km.solution if hasattr(km, "solution") else km.get("solution", "")
             match_tag = "相似候选" if getattr(km, "_match_type", "") == "fuzzy" else "已命中"
             parts.append(f"  ★[{match_tag}] {cause}")
+            km_script = (getattr(km, "script_name", "") or "").strip()
+            if km_script and km_script.lower() != cur_script:
+                parts.append(f"    （来自其他脚本 {km_script} 的条目）")
             if solution:
                 parts.append(f"    解决: {solution}")
     if result == "errScriptAborted":

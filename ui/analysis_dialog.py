@@ -386,18 +386,11 @@ class AnalysisDialog:
             self.summary_text.insert(tk.END, f"测试描述: {a['meta']['description']}\n")
         self.summary_text.insert(tk.END, "\n")
 
-        if a["failures"]:
-            self.summary_text.insert(tk.END,
-                f"失败/错误关键行（共 {len(a['failures'])} 条）:\n", "title")
-            for ln, line in a["failures"][:15]:
-                sl = extract_script_line(line)
-                label = f"[line:{sl}]" if sl else f"L{ln}"
-                self.summary_text.insert(tk.END, f"  {label}: ", "lineno")
-                self.summary_text.insert(tk.END, line + "\n", "error")
-            self.summary_text.insert(tk.END, "\n")
-
+        if a["failures"] or a.get("fail_contexts"):
             # 每个 fail 点的详细信息：按 Step 分组(疑似同根因) + 定位跳转 + 各自 Expected/Got
-            self.summary_text.insert(tk.END, "失败点详细分析\n", "title")
+            fail_contexts = a.get("fail_contexts", [])
+            self.summary_text.insert(
+                tk.END, f"失败点详细分析（共 {len(fail_contexts)} 条）\n", "title")
             fail_groups = group_fail_contexts(a.get("fail_contexts", []))
             for gi, group in enumerate(fail_groups, 1):
                 primary = group[0]
@@ -438,12 +431,17 @@ class AnalysisDialog:
 
         if a.get("kb_matches"):
             self.summary_text.insert(tk.END, "\n已知问题（知识库匹配）\n", "title")
+            cur_script = (getattr(self, "script_name", "") or "").strip().lower()
             for km in a["kb_matches"]:
                 cause = km.cause if hasattr(km, "cause") else km.get("cause", "")
                 solution = km.solution if hasattr(km, "solution") else km.get("solution", "")
                 category = km.category if hasattr(km, "category") else km.get("category", "")
                 hits = km.hit_count if hasattr(km, "hit_count") else km.get("hit_count", 0)
                 self.summary_text.insert(tk.END, f"  ★ [{category}] {cause}", "error")
+                km_script = (getattr(km, "script_name", "") or "").strip()
+                if km_script and km_script.lower() != cur_script:
+                    self.summary_text.insert(
+                        tk.END, f"  （其他脚本 {km_script} 的条目）", "lineno")
                 if hits > 0:
                     self.summary_text.insert(tk.END, f"  (命中 {hits} 次)", "lineno")
                 self.summary_text.insert(tk.END, "\n")
@@ -475,7 +473,11 @@ class AnalysisDialog:
         if fc.get("step"):
             s = fc["step"]
             self.summary_text.insert(tk.END, f"  所属 Step: Step {s['step_no']}  ", "hint")
-            self.summary_text.insert(tk.END, f"{s['step_desc']}\n", "ok")
+            desc = (s.get("step_desc") or "").strip()
+            if desc:
+                self.summary_text.insert(tk.END, f"{desc}\n", "ok")
+            else:
+                self.summary_text.insert(tk.END, "（日志中无 Step 描述）\n", "lineno")
         else:
             self.summary_text.insert(tk.END, "  所属 Step: (未识别)\n", "lineno")
         # 失败现象
@@ -483,6 +485,12 @@ class AnalysisDialog:
             self.summary_text.insert(tk.END, "  失败现象:\n", "hint")
             for line in fc["phenomenon"].splitlines():
                 self.summary_text.insert(tk.END, f"    {line}\n", "error")
+        # 失败现象上下文（失败行前后日志，帮助判断现场）
+        if fc.get("context"):
+            self.summary_text.insert(tk.END, "  失败现象上下文:\n", "hint")
+            for ctx_no, ctx_line in list(fc["context"])[:14]:
+                self.summary_text.insert(tk.END, f"    L{ctx_no}: ", "lineno")
+                self.summary_text.insert(tk.END, f"{ctx_line}\n")
         # 每个失败点自己的 Expected/Got
         if fc.get("expected") or fc.get("got"):
             self.summary_text.insert(tk.END, "  Expected vs Got:\n", "hint")
