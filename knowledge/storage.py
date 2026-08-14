@@ -5,13 +5,11 @@ import os
 import sys
 import time
 from .models import KBEntry
+from ..utils import get_data_dir
 
-# 内存缓存
-_kb_cache = {
-    "entries": None,
-    "timestamp": 0,
-    "ttl": 60  # 缓存有效期(秒)
-}
+# 内存缓存(按表格 ID 区分,避免 TCL/Python 表切换后串数据)
+_kb_cache = {}
+_kb_ttl = 60  # 缓存有效期(秒)
 from ..config import (
     KB_STORAGE_BACKEND as STORAGE_BACKEND,
     KB_REMOTE_HOST as REMOTE_KB_HOST,
@@ -42,11 +40,7 @@ def set_ssh_info(host=None, user=None, password=None):
 
 
 def _local_kb_path():
-    if getattr(sys, 'frozen', False):
-        base = os.path.dirname(sys.executable)
-    else:
-        base = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    return os.path.join(base, "monitor_tool", "knowledge_base.json")
+    return os.path.join(str(get_data_dir()), "knowledge_base.json")
 
 
 def _get_client():
@@ -145,11 +139,12 @@ def load_kb(use_cache=True):
         use_cache: 是否使用内存缓存(默认True),强制刷新时传False
     """
     global _kb_cache
+    key = _current_table_id
     
     # 检查缓存
-    if use_cache and _kb_cache["entries"] is not None:
-        if time.time() - _kb_cache["timestamp"] < _kb_cache["ttl"]:
-            return _kb_cache["entries"]
+    cached = _kb_cache.get(key)
+    if use_cache and cached and time.time() - cached["timestamp"] < _kb_ttl:
+        return cached["entries"]
     
     entries = None
     
@@ -174,8 +169,7 @@ def load_kb(use_cache=True):
     
     # 更新缓存
     if entries is not None:
-        _kb_cache["entries"] = entries
-        _kb_cache["timestamp"] = time.time()
+        _kb_cache[key] = {"entries": entries, "timestamp": time.time()}
     
     return entries if entries else []
 
@@ -201,8 +195,7 @@ def save_kb(entries):
         _save_local(entries)
     
     # 更新缓存
-    _kb_cache["entries"] = entries
-    _kb_cache["timestamp"] = time.time()
+    _kb_cache[_current_table_id] = {"entries": entries, "timestamp": time.time()}
 
 
 def add_entry(entry):
@@ -266,6 +259,9 @@ def batch_increment_hits(matched_entries):
         if (e.pattern, e.cause) in matched_keys:
             e.hit_count += 1
             changed = True
+            # 飞书后端: 增量同步命中次数(仅更新该字段,避免全量覆盖)
+            if STORAGE_BACKEND == "feishu":
+                _feishu_update_hit_count(e)
     if changed:
         _save_local(entries)  # 只写本地,不触发飞书全量重写
 
@@ -280,7 +276,7 @@ def _feishu_get_tenant_token():
 
 
 def _feishu_request(method, path, body=None, table_id=None):
-    """发送飞书 API 请求
+    """发送飞书 API 请求(复用 integrations.feishu_client 公共请求层)
     
     Args:
         method: HTTP方法
@@ -288,26 +284,10 @@ def _feishu_request(method, path, body=None, table_id=None):
         body: 请求体
         table_id: 表格ID(不指定则使用当前表格)
     """
-    from urllib.request import urlopen, Request
-    from urllib.error import URLError
-
-    token = _feishu_get_tenant_token()
-    if not token:
-        return None
-    
+    from ..integrations.feishu_client import feishu_request as _feishu_api_request
     use_table_id = table_id or _current_table_id
     url = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{FEISHU_BITABLE_TOKEN}/tables/{use_table_id}{path}"
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json",
-    }
-    data = json.dumps(body).encode() if body else None
-    req = Request(url, data=data, headers=headers, method=method)
-    try:
-        with urlopen(req, timeout=15) as resp:
-            return json.loads(resp.read().decode())
-    except (URLError, OSError):
-        return None
+    return _feishu_api_request(method, url, body)
 
 
 def set_kb_table(script_type="TCL"):
@@ -328,15 +308,22 @@ def _feishu_record_to_entry(record):
     fields = record.get("fields", {})
     return KBEntry(
         pattern=_feishu_get_text(fields.get("匹配模式", "")),
-        cause=_feishu_get_text(fields.get("失败原因", "")),
+        cause=_feishu_get_text(fields.get("问题原因", fields.get("失败原因", ""))),
         solution=_feishu_get_text(fields.get("解决方法", "")),
         category=_feishu_get_text(fields.get("分类", "其他")),
-        script_name=_feishu_get_text(fields.get("脚本名", "")),
+        script_name=_feishu_get_text(
+            fields.get("脚本名(示例日志链接)", fields.get("脚本名", ""))),
         step_info=_feishu_get_text(fields.get("所属Step", "")),
         added_by=_feishu_get_text(fields.get("提交人", "")),
-        added_at=str(fields.get("添加时间", "")),
+        added_at=_feishu_get_text(fields.get("添加时间", fields.get("修改时间", ""))),
         hit_count=int(fields.get("命中次数", 0) or 0),
         topo_type=_feishu_get_text(fields.get("拓扑类型", "")),
+        evidence=_feishu_get_text(fields.get("辅证", "")),
+        model=_feishu_get_text(fields.get("测试机型", "")),
+        chip=_feishu_get_text(fields.get("芯片类型", "")),
+        version=_feishu_get_text(fields.get("测试版本", "")),
+        report=_feishu_get_link(fields.get("所在的自动化测试报告", "")),
+        modified_at=_feishu_get_text(fields.get("修改时间", "")),
     )
 
 
@@ -350,23 +337,62 @@ def _feishu_get_text(val):
     return str(val) if val else ""
 
 
+def _feishu_get_link(val):
+    """从飞书链接/富文本字段提取 URL 或文本"""
+    if isinstance(val, str):
+        return val
+    if isinstance(val, dict):
+        return val.get("link") or val.get("text") or ""
+    if isinstance(val, list):
+        parts = []
+        for item in val:
+            if isinstance(item, dict):
+                parts.append(item.get("link") or item.get("text") or "")
+        return " ".join(parts).strip()
+    return ""
+
+
 def _feishu_entry_to_fields(entry):
     """KBEntry 转飞书字段"""
     fields = {
         "匹配模式": entry.pattern,
-        "失败原因": entry.cause,
-        "解决方法": entry.solution,
+        "问题原因": entry.cause,
         "分类": entry.category,
-        "脚本名": entry.script_name,
+        "脚本名(示例日志链接)": entry.script_name,
         "所属Step": entry.step_info,
         "提交人": entry.added_by,
-        "添加时间": entry.added_at,
         "命中次数": entry.hit_count,
     }
-    # 只在非空时添加新字段(兼容旧表)
+    # 注意: 当前飞书表结构没有"解决方法/添加时间"列,写入会报字段不存在错误,故不写入。
+    # 若后续在飞书侧新增"解决方法"列,可在下方补回 entry.solution。
     if entry.topo_type:
         fields["拓扑类型"] = entry.topo_type
+    if entry.evidence:
+        fields["辅证"] = entry.evidence
+    if entry.model:
+        fields["测试机型"] = entry.model
+    if entry.chip:
+        fields["芯片类型"] = entry.chip
+    if entry.version:
+        fields["测试版本"] = entry.version
+    if entry.report:
+        r = str(entry.report).strip()
+        if r.lower().startswith("http"):
+            fields["所在的自动化测试报告"] = {"link": r, "text": r}
+        else:
+            fields["所在的自动化测试报告"] = r
     return fields
+
+
+def _feishu_update_hit_count(entry):
+    """飞书增量更新单条记录的命中次数(仅更新该字段,不触发全量覆盖)"""
+    record_id = getattr(entry, "_record_id", "")
+    if not record_id:
+        return
+    try:
+        _feishu_request("PUT", f"/records/{record_id}", {"fields": {"命中次数": entry.hit_count}})
+    except Exception:
+        pass
 
 
 def _feishu_read():

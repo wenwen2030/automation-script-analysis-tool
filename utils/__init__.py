@@ -1,7 +1,28 @@
-"""工具函数：弹窗通知、汇总打印"""
+"""工具函数包: 弹窗通知、汇总打印、运行时数据目录"""
 
 import ctypes
+import os
+import sys
 import threading
+from pathlib import Path
+
+
+def get_data_dir():
+    """获取运行时数据目录(login_settings/last_results/knowledge_base/chat_histories 等)
+
+    开发环境: <项目根>/data
+    打包后:   <exe目录>/data
+    """
+    if getattr(sys, 'frozen', False):
+        base = Path(sys.executable).parent
+    else:
+        base = Path(__file__).resolve().parent.parent
+    data_dir = base / "data"
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    return data_dir
 
 
 def show_popup(result):

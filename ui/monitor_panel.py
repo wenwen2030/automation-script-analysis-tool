@@ -8,7 +8,7 @@ import paramiko
 
 from .. import theme
 from ..config import POLL_INTERVAL, FINISH_PATTERN, IGNORE_FILES
-from ..core.monitor import monitor, find_new_log
+from ..execution.monitor import monitor, find_new_log
 from ..utils import show_popup
 
 

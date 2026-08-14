@@ -230,6 +230,58 @@ def extract_fail_phenomenon(text, fail_line_no, lines_around=15):
     return "\n".join(detail_parts)
 
 
+def group_fail_contexts(fail_contexts):
+    """按所属 Step 聚合失败点: 同一 Step 内的多个失败点视为疑似同根因(连带), 组内首项为疑似首因
+
+    Args:
+        fail_contexts: analyze() 产出的失败上下文列表(每项含 line_no/expected/got/step/...)
+
+    Returns:
+        list[list[dict]]: 分组列表, 每组按行号升序; 无 Step 的失败点各自成组
+    """
+    if not fail_contexts:
+        return []
+    ordered = sorted(fail_contexts, key=lambda fc: fc.get("line_no", 0) if isinstance(fc, dict) else 0)
+
+    def _step_key(fc):
+        step = fc.get("step") if isinstance(fc, dict) else None
+        if isinstance(step, dict) and step.get("step_no"):
+            return ("step", str(step.get("step_no")))
+        return ("nostep", None)
+
+    groups = []
+    for fc in ordered:
+        key = _step_key(fc)
+        if groups and _step_key(groups[-1][0]) == key:
+            groups[-1].append(fc)
+        else:
+            groups.append([fc])
+    return groups
+
+
+def normalize_log_lines(text):
+    """把日志换行统一为 \n(CRLF 与单独 CR 都转成 LF)
+
+    目的: Tk Text 只按 \n 分行, 而 Python splitlines() 也会在 \r 处分行;
+    终端日志常含大量 \r\r\n, 若不归一化, 展示行号与 analyzer 行号会错位,
+    导致"定位跳转"不准确。只用于展示层, 不影响原始文本。
+    """
+    if not text:
+        return text
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def extract_script_line(text):
+    """从日志行提取脚本源码行号 [line:NNN], 无则返回 None
+
+    例: "13:02:43 [line:169] #Proc -- 00 00 00" -> "169"
+    """
+    if not text:
+        return None
+    m = re.search(r"\[line:(\d+)\]", text)
+    return m.group(1) if m else None
+
+
 def find_local_script(script_name, search_dir=None):
     """在本地搜索脚本源码文件（使用索引加速）"""
     from .script_index import find_script
@@ -322,8 +374,23 @@ def analyze(text, script_name=None, search_dir=None):
     hints = match_patterns(text)
 
     # 匹配用户自定义知识库
-    from ..knowledge import match_knowledge
-    kb_matches = match_knowledge(text, script_name=script_name or "")
+    if result == "pass":
+        # PASS 日志不做失败知识库匹配, 避免把无关"相似候选"当成已知问题
+        kb_matches = []
+    else:
+        from ..knowledge import match_knowledge
+        # 把结构化失败上下文(失败行/Expected/Got/Step/现象)传给匹配器,提升匹配质量
+        first_step = fail_contexts[0].get("step") if fail_contexts else None
+        step_info = ""
+        if first_step:
+            step_info = "Step %s: %s" % (first_step.get("step_no", ""),
+                                         first_step.get("step_desc", ""))
+        kb_matches = match_knowledge(
+            text,
+            script_name=script_name or "",
+            step_info=step_info,
+            fail_contexts=fail_contexts,
+        )
 
     # 中文摘要
     parts = [f"测试结果: {result.upper()}"]
@@ -347,7 +414,8 @@ def analyze(text, script_name=None, search_dir=None):
         for km in kb_matches:
             cause = km.cause if hasattr(km, "cause") else km.get("cause", "")
             solution = km.solution if hasattr(km, "solution") else km.get("solution", "")
-            parts.append(f"  ★ {cause}")
+            match_tag = "相似候选" if getattr(km, "_match_type", "") == "fuzzy" else "已命中"
+            parts.append(f"  ★[{match_tag}] {cause}")
             if solution:
                 parts.append(f"    解决: {solution}")
     if result == "errScriptAborted":

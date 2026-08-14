@@ -8,9 +8,9 @@ import tkinter.ttk as ttk
 from tkinter import messagebox
 
 from .. import theme
-from .models import KBEntry, CATEGORIES, TOPO_TYPES
-from .storage import add_entry, load_kb
-from .matcher import infer_topo_type
+from ..knowledge.models import KBEntry, CATEGORIES, TOPO_TYPES
+from ..knowledge.storage import add_entry, load_kb
+from ..knowledge.matcher import infer_topo_type
 
 
 def _extract_json(text):

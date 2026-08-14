@@ -20,6 +20,7 @@ from urllib.request import urlopen, Request
 from urllib.error import URLError, HTTPError
 
 from ..config import APP_VERSION, GITHUB_REPO
+from ..utils import get_data_dir
 
 
 # ============================================================================
@@ -33,33 +34,19 @@ REQUEST_TIMEOUT = 10  # HTTP请求超时(秒)
 NOTES_MAX_LENGTH = 2000  # 更新日志最大长度
 
 
-# ============================================================================
-# 文件路径工具
-# ============================================================================
-
-def _get_app_dir():
-    """获取应用目录(用于存储缓存、配置等)"""
-    if getattr(sys, 'frozen', False):
-        # PyInstaller打包环境,exe所在目录
-        return os.path.dirname(sys.executable)
-    else:
-        # Python解释器环境,项目根目录
-        return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-
 def _get_cache_file():
     """获取缓存文件路径"""
-    return os.path.join(_get_app_dir(), ".update_cache")
+    return os.path.join(str(get_data_dir()), ".update_cache")
 
 
 def _get_skip_version_file():
     """获取跳过版本记录文件路径"""
-    return os.path.join(_get_app_dir(), ".skip_version")
+    return os.path.join(str(get_data_dir()), ".skip_version")
 
 
 def _get_download_dir():
     """获取下载目录"""
-    download_dir = os.path.join(_get_app_dir(), "downloads")
+    download_dir = os.path.join(str(get_data_dir()), "downloads")
     if not os.path.exists(download_dir):
         try:
             os.makedirs(download_dir)

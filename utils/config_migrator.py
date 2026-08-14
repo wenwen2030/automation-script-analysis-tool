@@ -9,6 +9,8 @@ import shutil
 import sys
 from pathlib import Path
 
+from . import get_data_dir
+
 
 def get_config_dir():
     """获取配置文件目录
@@ -65,6 +67,13 @@ def get_config_files():
     ]
 
 
+def _target_dir(filename):
+    """运行时数据文件进 data/, 敏感配置留在根目录"""
+    if filename == "config_secrets.json":
+        return get_config_dir()
+    return get_data_dir()
+
+
 def migrate_configs(old_dir=None):
     """迁移配置文件
     
@@ -89,14 +98,13 @@ def migrate_configs(old_dir=None):
         return result
     
     old_dir = Path(old_dir)
-    new_dir = get_config_dir()
     
     # 2. 迁移配置文件
     config_files = get_config_files()
     
     for filename in config_files:
         old_file = old_dir / filename
-        new_file = new_dir / filename
+        new_file = _target_dir(filename) / filename
         
         # 跳过不存在的文件
         if not old_file.exists():
@@ -128,11 +136,10 @@ def show_migration_dialog(parent=None):
     from tkinter import messagebox, filedialog
     
     # 检查是否需要迁移
-    new_dir = get_config_dir()
     config_files = get_config_files()
     
     # 如果已有配置文件,跳过迁移
-    existing = [f for f in config_files if (new_dir / f).exists()]
+    existing = [f for f in config_files if (_target_dir(f) / f).exists()]
     if len(existing) >= 3:  # 至少有3个配置文件,说明已经有配置了
         return True
     

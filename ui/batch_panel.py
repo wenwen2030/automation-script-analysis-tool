@@ -1,5 +1,6 @@
 """批量跑模式的 GUI 控制面板"""
 
+import os
 import time
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -9,11 +10,11 @@ from tkinter import messagebox
 import paramiko
 
 from .. import theme
-from ..analysis import AnalysisDialog
+from .analysis_dialog import AnalysisDialog
 from ..config import MAX_RETRY
-from ..core.monitor import monitor
+from ..execution.monitor import monitor
 from .ssh_terminal import SshTerminal, SshTerminalContainer
-from ..utils import show_popup
+from ..utils import get_data_dir, show_popup
 from ..ssh_utils import get_ssh_client
 
 
@@ -64,6 +65,9 @@ class BatchControlPanel:
         # 应用主题（来自登录界面保存的设置）
         theme.apply(self.root)
         pal = theme.palette()
+
+        # 顶部菜单栏（文件/工具/设置/帮助）
+        self._build_menu()
 
         # 顶部状态栏
         header = ttk.Frame(self.root, padding=(15, 10))
@@ -273,6 +277,75 @@ class BatchControlPanel:
         # 构建完成后再强制 apply 一次，确保所有 ttk 控件样式刷新
         self.root.update_idletasks()
         theme.apply(self.root)
+
+    # ---- 菜单栏 ----
+
+    def _build_menu(self):
+        menubar = tk.Menu(self.root)
+
+        m_file = tk.Menu(menubar, tearoff=0)
+        m_file.add_command(label="打开本地数据目录", command=self._open_data_dir)
+        m_file.add_command(label="保存结果", command=self._save_results)
+        m_file.add_separator()
+        m_file.add_command(label="返回登录", command=self._on_back)
+        menubar.add_cascade(label="文件(F)", menu=m_file)
+
+        m_tool = tk.Menu(menubar, tearoff=0)
+        m_tool.add_command(label="一键上传日志到服务器", accelerator="Ctrl+U",
+                           command=self._open_upload)
+        m_tool.add_command(label="知识库管理", command=self._open_kb_manager)
+        menubar.add_cascade(label="工具(T)", menu=m_tool)
+
+        m_set = tk.Menu(menubar, tearoff=0)
+        m_set.add_checkbutton(label="弹窗通知", variable=self.popup_var,
+                              command=self._on_popup_toggle)
+        m_theme = tk.Menu(m_set, tearoff=0)
+        m_theme.add_radiobutton(label="亮色", variable=self.theme_var, value="light")
+        m_theme.add_radiobutton(label="暗色", variable=self.theme_var, value="dark")
+        m_set.add_cascade(label="主题", menu=m_theme)
+        menubar.add_cascade(label="设置(S)", menu=m_set)
+
+        m_help = tk.Menu(menubar, tearoff=0)
+        m_help.add_command(label="关于", command=self._show_about)
+        m_help.add_command(label="快捷键说明", command=self._show_shortcuts)
+        menubar.add_cascade(label="帮助(H)", menu=m_help)
+
+        self.root.config(menu=menubar)
+        self.root.bind("<Control-u>", lambda e: self._open_upload())
+
+    def _open_data_dir(self):
+        """打开本地运行时数据目录(data/)"""
+        try:
+            os.startfile(str(get_data_dir()))
+        except Exception as e:
+            messagebox.showerror("打开失败", str(e), parent=self.root)
+
+    def _open_upload(self):
+        """打开一键上传日志对话框"""
+        from .upload_dialog import UploadDialog
+        UploadDialog(self.root)
+
+    def _open_kb_manager(self):
+        """打开知识库管理窗口"""
+        from .kb_manager_dialog import show_manager_dialog
+        show_manager_dialog(self.root)
+
+    def _show_about(self):
+        messagebox.showinfo(
+            "关于",
+            "Monitor Tool - PicOS自动化测试脚本监控工具\n\n"
+            "批量跑 / 监控 / 日志分析 / AI 分析 / 知识库匹配",
+            parent=self.root,
+        )
+
+    def _show_shortcuts(self):
+        messagebox.showinfo(
+            "快捷键说明",
+            "Ctrl+U  一键上传日志到服务器\n"
+            "Ctrl+F  分析窗口内搜索日志\n"
+            "Ctrl+S  分析窗口内保存/导出",
+            parent=self.root,
+        )
 
         # tag_configure 必须在 theme apply 之后，否则会被主题覆盖
         self.result_tree.tag_configure("pass", foreground="#1aaa55")
@@ -1117,7 +1190,6 @@ class BatchControlPanel:
     def _save_results(self):
         """保存执行结果到本地文件"""
         import json as _json
-        import sys as _sys
         import os as _os
         results = []
         for item_id in self.result_tree.get_children():
@@ -1126,11 +1198,7 @@ class BatchControlPanel:
             duration = self.result_tree.set(item_id, "duration")
             results.append({"script": script, "result": result, "duration": duration})
         try:
-            if getattr(_sys, 'frozen', False):
-                base = _os.path.dirname(_sys.executable)
-            else:
-                base = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
-            path = _os.path.join(base, "last_results.json")
+            path = _os.path.join(str(get_data_dir()), "last_results.json")
             with open(path, "w", encoding="utf-8") as f:
                 _json.dump(results, f, ensure_ascii=False, indent=2)
             print(f"[save_results] saved {len(results)} items to {path}")
@@ -1140,14 +1208,9 @@ class BatchControlPanel:
     def _load_results(self):
         """恢复上次保存的执行结果"""
         import json as _json
-        import sys as _sys
         import os as _os
         try:
-            if getattr(_sys, 'frozen', False):
-                base = _os.path.dirname(_sys.executable)
-            else:
-                base = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
-            path = _os.path.join(base, "last_results.json")
+            path = _os.path.join(str(get_data_dir()), "last_results.json")
             if not _os.path.exists(path):
                 print(f"[load_results] not found: {path}")
                 return

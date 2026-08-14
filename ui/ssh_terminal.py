@@ -11,9 +11,8 @@ except ImportError:
     pyte = None
 
 def _settings_path():
-    if getattr(sys, "frozen", False):
-        return os.path.join(os.path.dirname(sys.executable), "ssh_terminal_settings.json")
-    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ssh_terminal_settings.json")
+    from ..utils import get_data_dir
+    return os.path.join(str(get_data_dir()), "ssh_terminal_settings.json")
 
 def _load_terminal_settings():
     p = _settings_path()

@@ -7,6 +7,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 
 from .. import theme
+from ..utils import get_data_dir
 from ..config import (
     DEFAULT_HOST, DEFAULT_USER, DEFAULT_PASS, DEFAULT_DIR,
     DEFAULT_AUTOMATION_CMD, DEFAULT_DUT_NAME,
@@ -16,11 +17,7 @@ from ..config import (
 
 
 def _get_settings_path():
-    if getattr(sys, 'frozen', False):
-        base = os.path.dirname(sys.executable)
-    else:
-        base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(base, "login_settings.json")
+    return os.path.join(str(get_data_dir()), "login_settings.json")
 
 
 def _load_settings():

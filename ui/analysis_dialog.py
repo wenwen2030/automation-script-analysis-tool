@@ -1,20 +1,26 @@
 """分析窗口主 UI：整合搜索、Fail 跳转、历史、导出"""
 
 import os
+import re
 import threading
 import tkinter as tk
 import tkinter.ttk as ttk
 from tkinter import messagebox, simpledialog
 
 from .. import theme
-from .analyzer import analyze_remote
-from .search_bar import SearchBar
-from .source_viewer import SourceViewer
+from ..analysis.analyzer import (
+    analyze_remote,
+    extract_script_line,
+    group_fail_contexts,
+    normalize_log_lines,
+)
+from ..analysis.search_bar import SearchBar
+from ..analysis.source_viewer import SourceViewer
 from ..knowledge import match_knowledge, set_ssh_info as kb_set_ssh_info
-from ..knowledge.add_dialog import show_add_dialog
-from .highlighter import configure_tags as hl_configure_tags, highlight_text
-from .config_extractor import extract_configs_by_step, format_steps_for_display
-from .ai_chat import AiChatTab
+from .kb_add_dialog import show_add_dialog
+from ..analysis.highlighter import configure_tags as hl_configure_tags, highlight_text
+from ..analysis.config_extractor import extract_configs_by_step, format_steps_for_display
+from ..analysis.ai_chat import AiChatTab
 
 
 class AnalysisDialog:
@@ -134,6 +140,8 @@ class AnalysisDialog:
         )
         # 配置语法高亮 tag
         hl_configure_tags(self.log_text)
+        # 定位跳转时的高亮 tag
+        self.log_text.tag_configure("jump_hl", background="#3f3f6b")
         l_v = ttk.Scrollbar(log_tab, orient=tk.VERTICAL, command=self.log_text.yview)
         l_h = ttk.Scrollbar(log_tab, orient=tk.HORIZONTAL, command=self.log_text.xview)
         self.log_text.config(yscrollcommand=l_v.set, xscrollcommand=l_h.set)
@@ -209,7 +217,7 @@ class AnalysisDialog:
 
     def _load_file_list(self):
         try:
-            from .analyzer import _get_ssh_client
+            from ..analysis.analyzer import _get_ssh_client
             client = _get_ssh_client(self.host, self.user, self.password)
             _, stdout, _ = client.exec_command(
                 f"ls -t {self.monitor_dir}/*.txt 2>/dev/null")
@@ -290,7 +298,7 @@ class AnalysisDialog:
     def _do_analyze(self, generation, script_name, log_file):
         try:
             # 第一步:下载日志并优先显示。
-            from .analyzer import ssh_read_file
+            from ..analysis.analyzer import ssh_read_file
             raw_text = ssh_read_file(
                 self.host, self.user, self.password, log_file
             )
@@ -304,7 +312,7 @@ class AnalysisDialog:
             set_kb_table(infer_script_type(script_name))
 
             # 第三步:执行分析。
-            from .analyzer import analyze
+            from ..analysis.analyzer import analyze
             analysis = analyze(raw_text, script_name=script_name)
             self._safe_after(
                 lambda: self._deliver_analysis(
@@ -338,7 +346,8 @@ class AnalysisDialog:
 
     def _render_log_first(self, raw_text):
         """先把完整日志显示出来，让用户能立即查看"""
-        self._set_text(self.log_text, raw_text)
+        # 归一化换行, 保证 Tk 行号与 analyzer 的行号一致(定位跳转才准确)
+        self._set_text(self.log_text, normalize_log_lines(raw_text))
         # 大文件跳过全文高亮
         if len(raw_text) < 200000:
             highlight_text(self.log_text)
@@ -379,45 +388,31 @@ class AnalysisDialog:
             self.summary_text.insert(tk.END,
                 f"失败/错误关键行（共 {len(a['failures'])} 条）:\n", "title")
             for ln, line in a["failures"][:15]:
-                self.summary_text.insert(tk.END, f"  L{ln}: ", "lineno")
+                sl = extract_script_line(line)
+                label = f"[line:{sl}]" if sl else f"L{ln}"
+                self.summary_text.insert(tk.END, f"  {label}: ", "lineno")
                 self.summary_text.insert(tk.END, line + "\n", "error")
             self.summary_text.insert(tk.END, "\n")
 
-            # 每个 fail 点的详细信息：所属 Step + 现象 + 组包
+            # 每个 fail 点的详细信息：按 Step 分组(疑似同根因) + 定位跳转 + 各自 Expected/Got
             self.summary_text.insert(tk.END, "失败点详细分析\n", "title")
-            for idx, fc in enumerate(a.get("fail_contexts", []), 1):
-                self.summary_text.insert(tk.END, f"\n[失败点 {idx}] L{fc['line_no']}  ", "title")
-                # 嵌入"加入知识库"按钮
-                add_btn = ttk.Button(self.summary_text, text="+知识库",
-                                     command=lambda fc=fc, idx=idx: self._add_fail_to_kb(fc, idx))
-                self.summary_text.window_create(tk.END, window=add_btn)
+            fail_groups = group_fail_contexts(a.get("fail_contexts", []))
+            for gi, group in enumerate(fail_groups, 1):
+                primary = group[0]
+                step_label = "未知Step"
+                if primary.get("step"):
+                    step_label = "Step %s" % primary["step"].get("step_no", "")
+                grp_suffix = f"（{step_label} · {len(group)} 个失败点）" if len(group) > 1 else f"（{step_label}）"
+                self.summary_text.insert(tk.END, f"\n[失败点组 {gi}] {grp_suffix}", "title")
+                if len(group) > 1:
+                    self.summary_text.insert(tk.END, "  ★ 首因, 其余为疑似连带失败", "hint")
                 self.summary_text.insert(tk.END, "\n")
-                # Step 信息
-                if fc.get("step"):
-                    s = fc["step"]
-                    self.summary_text.insert(tk.END,
-                        f"  所属 Step: Step {s['step_no']}  ", "hint")
-                    self.summary_text.insert(tk.END, f"{s['step_desc']}\n", "ok")
-                else:
-                    self.summary_text.insert(tk.END, "  所属 Step: (未识别)\n", "lineno")
-                # 失败现象
-                if fc.get("phenomenon"):
-                    self.summary_text.insert(tk.END, "  失败现象:\n", "hint")
-                    for line in fc["phenomenon"].splitlines():
-                        self.summary_text.insert(tk.END, f"    {line}\n", "error")
-                # 组包信息
-                if fc.get("packet"):
-                    p = fc["packet"]
-                    self.summary_text.insert(tk.END, "  发包构造:\n", "hint")
-                    if p.get("stream"):
-                        self.summary_text.insert(tk.END, f"    stream:   {p['stream']}\n")
-                    if p.get("protocol"):
-                        self.summary_text.insert(tk.END, f"    protocol: {p['protocol']}\n")
-                    if p.get("ip"):
-                        self.summary_text.insert(tk.END, f"    ip:       {p['ip']}\n")
+                for j, fc in enumerate(group):
+                    self._render_fail_point(fc, is_primary=(j == 0))
             self.summary_text.insert(tk.END, "\n")
 
-        if a["expected"] or a["got"]:
+        # 无结构化失败点时兜底显示全局 Expected/Got(有失败点时会逐点显示)
+        if not a.get("fail_contexts") and (a["expected"] or a["got"]):
             self.summary_text.insert(tk.END, "Expected vs Got\n", "title")
             if a["expected"]:
                 self.summary_text.insert(tk.END, f"  Expected: {a['expected']}\n", "ok")
@@ -454,6 +449,111 @@ class AnalysisDialog:
                     self.summary_text.insert(tk.END, f"    解决: {solution}\n", "hint")
 
         self.summary_text.config(state=tk.DISABLED)
+
+    def _render_fail_point(self, fc, is_primary=True):
+        """渲染单个失败点: 行号定位 + Step + 现象 + 各自的 Expected/Got + 组包"""
+        line_no = fc.get("line_no", 0)
+        script_line = self._fail_script_line(fc)
+        label = f"[line:{script_line}]" if script_line else f"L{line_no}"
+        prefix = "  ★ " if is_primary else "  · "
+        self.summary_text.insert(tk.END, f"{prefix}{label}  ",
+                                 "title" if is_primary else "lineno")
+        # 定位按钮: 优先按脚本行号 [line:NNN] 定位, 找不到再回退物理行号
+        jump_btn = ttk.Button(self.summary_text, text="定位",
+                              command=lambda n=line_no, s=script_line: self._jump_to_line(n, s))
+        self.summary_text.window_create(tk.END, window=jump_btn)
+        # 加入知识库按钮
+        add_btn = ttk.Button(self.summary_text, text="+知识库",
+                             command=lambda fc=fc, n=line_no: self._add_fail_to_kb(fc, n))
+        self.summary_text.window_create(tk.END, window=add_btn)
+        if not is_primary:
+            self.summary_text.insert(tk.END, "  (疑似与首因同根因, 连带失败)", "hint")
+        self.summary_text.insert(tk.END, "\n")
+        # Step 信息
+        if fc.get("step"):
+            s = fc["step"]
+            self.summary_text.insert(tk.END, f"  所属 Step: Step {s['step_no']}  ", "hint")
+            self.summary_text.insert(tk.END, f"{s['step_desc']}\n", "ok")
+        else:
+            self.summary_text.insert(tk.END, "  所属 Step: (未识别)\n", "lineno")
+        # 失败现象
+        if fc.get("phenomenon"):
+            self.summary_text.insert(tk.END, "  失败现象:\n", "hint")
+            for line in fc["phenomenon"].splitlines():
+                self.summary_text.insert(tk.END, f"    {line}\n", "error")
+        # 每个失败点自己的 Expected/Got
+        if fc.get("expected") or fc.get("got"):
+            self.summary_text.insert(tk.END, "  Expected vs Got:\n", "hint")
+            if fc.get("expected"):
+                self.summary_text.insert(tk.END, f"    Expected: {fc['expected']}\n", "ok")
+            if fc.get("got"):
+                self.summary_text.insert(tk.END, f"    Got:      {fc['got']}\n", "error")
+        # 组包信息
+        if fc.get("packet"):
+            p = fc["packet"]
+            self.summary_text.insert(tk.END, "  发包构造:\n", "hint")
+            if p.get("stream"):
+                self.summary_text.insert(tk.END, f"    stream:   {p['stream']}\n")
+            if p.get("protocol"):
+                self.summary_text.insert(tk.END, f"    protocol: {p['protocol']}\n")
+            if p.get("ip"):
+                self.summary_text.insert(tk.END, f"    ip:       {p['ip']}\n")
+
+    def _fail_script_line(self, fc):
+        """从失败点取脚本源码行号 [line:NNN]"""
+        line_text = ""
+        if self._analysis and fc.get("line_no"):
+            for ln, line in self._analysis.get("failures", []):
+                if ln == fc.get("line_no"):
+                    line_text = line
+                    break
+        if not line_text and fc.get("phenomenon"):
+            line_text = fc["phenomenon"].splitlines()[0] if fc["phenomenon"] else ""
+        return extract_script_line(line_text)
+
+    def _jump_to_line(self, line_no, script_line=None):
+        """定位到完整日志: 优先按脚本行号 [line:NNN] 跳(连续同标记块一起高亮), 否则按物理行号"""
+        try:
+            self.nb.select(1)  # 完整日志标签
+            self.log_text.tag_remove("jump_hl", "1.0", tk.END)
+            start = None
+            if script_line:
+                found = self.log_text.search(f"[line:{script_line}]", "1.0",
+                                             stopindex=tk.END)
+                if found:
+                    # 高亮从行首开始(而非匹配列), 整行醒目
+                    start = f"{found.split('.')[0]}.0"
+            if not start:
+                start = f"{line_no}.0"
+            end = self._jump_block_end(start, script_line)
+            self.log_text.see(start)
+            self.log_text.tag_add("jump_hl", start, end)
+            self.top.after(2500, self._clear_jump_hl)
+        except (tk.TclError, RuntimeError):
+            pass
+
+    def _jump_block_end(self, start, script_line):
+        """计算高亮块结束位置: 按脚本行号定位时高亮到最后一个连续同标记行, 否则到行尾"""
+        first_line = int(start.split(".")[0])
+        if not script_line:
+            return f"{first_line}.end"
+        marker = f"[line:{script_line}]"
+        last_line = int(self.log_text.index("end-1c").split(".")[0])
+        end_line = first_line
+        for n in range(first_line, last_line + 1):
+            if marker in self.log_text.get(f"{n}.0", f"{n}.end"):
+                end_line = n
+            else:
+                break
+        return f"{end_line}.end"
+
+    def _clear_jump_hl(self):
+        if self._closed:
+            return
+        try:
+            self.log_text.tag_remove("jump_hl", "1.0", tk.END)
+        except (tk.TclError, RuntimeError):
+            pass
 
     # ---- 操作按钮 ----
 

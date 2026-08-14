@@ -13,6 +13,7 @@ CATEGORIES = [
     "脚本问题",
     "配置问题",
     "硬件问题",
+    "平台不支持",
     "随机性问题",
     "其他",
 ]
@@ -37,6 +38,14 @@ class KBEntry:
     added_at: str = ""        # 添加时间
     hit_count: int = 0        # 命中次数
     topo_type: str = ""       # 拓扑类型: 单机/组网/未知
+
+    # 飞书新表结构字段(兼容旧数据)
+    evidence: str = ""        # 辅证(Expected/Got/关键日志行)
+    model: str = ""           # 测试机型
+    chip: str = ""            # 芯片类型
+    version: str = ""         # 测试版本
+    report: str = ""          # 所在的自动化测试报告(链接/标题)
+    modified_at: str = ""     # 修改时间
     
     # 多条件匹配
     secondary_patterns: list = field(default_factory=list)  # 辅助匹配条件(全部满足才算命中)
@@ -87,16 +96,26 @@ class KBEntry:
             except re.error:
                 self._compiled_exclude.append(("text", p))
 
-    def matches(self, text: str) -> bool:
+    def matches(self, text: str, normalized: bool = False) -> bool:
         """匹配文本,返回是否命中
         
         匹配逻辑:
         1. 主pattern必须匹配
         2. 所有secondary_patterns必须匹配
         3. 任一exclude_patterns匹配则排除
+
+        Args:
+            text: 待匹配文本(日志全文或片段)
+            normalized: 是否对文本/纯文本模式做归一化(掩码 IP/MAC/数字等易变 token)
         """
         if self._pattern_type == "empty":
             return False
+
+        if normalized:
+            text = normalize_log_text(text)
+            text_pattern = normalize_log_text(self.pattern)
+        else:
+            text_pattern = self.pattern
         
         # 1. 主pattern匹配
         if self._pattern_type == "regex":
@@ -106,7 +125,7 @@ class KBEntry:
             except Exception:
                 return False
         else:
-            if self.pattern.lower() not in text.lower():
+            if text_pattern.lower() not in text.lower():
                 return False
         
         # 2. 辅助条件检查(全部满足)
@@ -115,7 +134,8 @@ class KBEntry:
                 if not pobj.search(text):
                     return False
             else:
-                if pobj.lower() not in text.lower():
+                p = normalize_log_text(pobj) if normalized else pobj
+                if p.lower() not in text.lower():
                     return False
         
         # 3. 排除条件检查(任一满足则排除)
@@ -124,7 +144,8 @@ class KBEntry:
                 if pobj.search(text):
                     return False
             else:
-                if pobj.lower() in text.lower():
+                p = normalize_log_text(pobj) if normalized else pobj
+                if p.lower() in text.lower():
                     return False
         
         return True
@@ -144,6 +165,18 @@ class KBEntry:
         # 只在非空时添加新字段(兼容旧数据)
         if self.topo_type:
             d["topo_type"] = self.topo_type
+        if self.evidence:
+            d["evidence"] = self.evidence
+        if self.model:
+            d["model"] = self.model
+        if self.chip:
+            d["chip"] = self.chip
+        if self.version:
+            d["version"] = self.version
+        if self.report:
+            d["report"] = self.report
+        if self.modified_at:
+            d["modified_at"] = self.modified_at
         if self.secondary_patterns:
             d["secondary_patterns"] = self.secondary_patterns
         if self.exclude_patterns:
@@ -164,7 +197,27 @@ class KBEntry:
             added_at=d.get("added_at", ""),
             hit_count=d.get("hit_count", 0),
             topo_type=d.get("topo_type", ""),
+            evidence=d.get("evidence", ""),
+            model=d.get("model", ""),
+            chip=d.get("chip", ""),
+            version=d.get("version", ""),
+            report=d.get("report", ""),
+            modified_at=d.get("modified_at", ""),
             secondary_patterns=d.get("secondary_patterns", []),
             exclude_patterns=d.get("exclude_patterns", []),
         )
         return entry
+
+
+def normalize_log_text(text):
+    """把日志中易变的 token 掩码为占位符,提升匹配鲁棒性
+
+    当前掩码: 时间 HH:MM:SS / IPv4 / MAC / 十六进制 0x...
+    """
+    if not text:
+        return text
+    text = re.sub(r"\b\d{1,2}:\d{2}:\d{2}\b", "<TIME>", text)
+    text = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", "<IP>", text)
+    text = re.sub(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b", "<MAC>", text)
+    text = re.sub(r"\b0[xX][0-9A-Fa-f]+\b", "<HEX>", text)
+    return text

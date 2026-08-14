@@ -1,8 +1,8 @@
 """自动更新模块测试脚本
 
 运行方式:
-    cd d:\Kiro\monitor_tool
-    python test_updater.py
+    cd D:/Kiro/monitor_tool
+    python tests/test_updater.py
 """
 
 import os
@@ -12,8 +12,11 @@ import json
 import tkinter as tk
 from tkinter import messagebox
 
+# 手动运行脚本, 不参与 pytest 收集
+__test__ = False
+
 # 添加项目路径
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from monitor_tool.integrations.updater import (
     _check_update_sync,
@@ -220,7 +223,7 @@ def test_ui():
     def test_check():
         """测试检查更新"""
         print("\n用户点击: 检查更新")
-        from integrations.updater import check_update
+        from monitor_tool.integrations.updater import check_update
         check_update(root)
     
     tk.Button(frame, text="检查更新", command=test_check, width=20).pack(pady=5)

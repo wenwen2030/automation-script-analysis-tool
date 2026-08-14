@@ -15,6 +15,8 @@ config_secrets.json
 # 嵌套误生成目录
 monitor_tool/
 
-# AI 分析聊天记录(含设备日志与密码) 与运行时缓存
-chat_histories/
-.update_cache
+# 运行时数据目录(登录设置/结果/知识库镜像/聊天记录/更新缓存等)
+data/
+
+# pytest 缓存
+.pytest_cache/

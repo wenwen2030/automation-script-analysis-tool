@@ -5,8 +5,8 @@ import tkinter.ttk as ttk
 from tkinter import messagebox
 
 from .. import theme
-from .models import KBEntry, CATEGORIES
-from .storage import load_kb, save_kb, delete_entry
+from ..knowledge.models import KBEntry, CATEGORIES
+from ..knowledge.storage import load_kb, save_kb, delete_entry
 
 
 def show_manager_dialog(parent):

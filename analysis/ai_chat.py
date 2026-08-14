@@ -9,6 +9,7 @@ import tkinter as tk
 import tkinter.ttk as ttk
 
 from .. import theme
+from ..utils import get_data_dir
 
 # DeepSeek 系统提示词
 SYSTEM_PROMPT = """\
@@ -34,16 +35,12 @@ SYSTEM_PROMPT = """\
 
 
 def _get_chat_history_dir():
-    """获取对话历史存储目录"""
-    if getattr(sys, 'frozen', False):
-        base = os.path.dirname(sys.executable)
-    else:
-        base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    history_dir = os.path.join(base, "chat_histories")
+    """获取对话历史存储目录(data/chat_histories)"""
+    history_dir = os.path.join(str(get_data_dir()), "chat_histories")
     if not os.path.exists(history_dir):
         try:
             os.makedirs(history_dir)
-        except:
+        except Exception:
             pass
     return history_dir
 
@@ -486,7 +483,36 @@ class AiChatTab(ttk.Frame):
             script_name = self.get_script_name_fn() if self.get_script_name_fn else ""
 
             from ..knowledge import match_knowledge
-            matches = match_knowledge(log_content, script_name=script_name)
+            from . import analyzer as _analyzer
+            fail_lines = _analyzer.find_failure_lines(log_content, limit=5)
+            if not fail_lines:
+                # 日志无失败点, 不注入失败知识库参考
+                return ""
+            fail_contexts = []
+            step_info = ""
+            for line_no, _line in fail_lines:
+                ctx = _analyzer.get_context(log_content, line_no)
+                snippet = "\n".join(l for _, l in ctx)
+                exp, got = _analyzer.extract_expected_got(snippet)
+                step = _analyzer.find_step_before_line(log_content, line_no)
+                phenomenon = _analyzer.extract_fail_phenomenon(log_content, line_no)
+                fail_contexts.append({
+                    "line_no": line_no,
+                    "line": _line,
+                    "expected": exp,
+                    "got": got,
+                    "step": step,
+                    "phenomenon": phenomenon,
+                })
+                if step and not step_info:
+                    step_info = "Step %s: %s" % (step.get("step_no", ""),
+                                                 step.get("step_desc", ""))
+            matches = match_knowledge(
+                log_content,
+                script_name=script_name,
+                step_info=step_info,
+                fail_contexts=fail_contexts,
+            )
 
             if not matches:
                 return ""
@@ -495,7 +521,8 @@ class AiChatTab(ttk.Frame):
             top_matches = matches[:5]
             lines = ["## 知识库参考(历史上类似问题的已知根因)："]
             for i, m in enumerate(top_matches, 1):
-                lines.append(f"{i}. [{m.category}] {m.cause}")
+                tag = "(相似候选,需确认)" if getattr(m, "_match_type", "") == "fuzzy" else ""
+                lines.append(f"{i}. [{m.category}] {m.cause} {tag}".rstrip())
                 if m.solution:
                     lines.append(f"   解决: {m.solution}")
                 if m.script_name:
