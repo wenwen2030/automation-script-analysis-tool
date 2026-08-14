@@ -3,6 +3,7 @@
 import os
 import time
 import threading
+import webbrowser
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import tkinter as tk
 import tkinter.ttk as ttk
@@ -12,6 +13,7 @@ import paramiko
 from .. import theme
 from .analysis_dialog import AnalysisDialog
 from ..config import MAX_RETRY
+from ..config import FEISHU_KB_URL
 from ..execution.monitor import monitor
 from .ssh_terminal import SshTerminal, SshTerminalContainer
 from ..utils import get_data_dir, show_popup
@@ -66,9 +68,6 @@ class BatchControlPanel:
         theme.apply(self.root)
         pal = theme.palette()
 
-        # 顶部菜单栏（文件/工具/设置/帮助）
-        self._build_menu()
-
         # 顶部状态栏
         header = ttk.Frame(self.root, padding=(15, 10))
         header.pack(fill="x")
@@ -97,6 +96,9 @@ class BatchControlPanel:
                      values=["light", "dark"], width=6, state="readonly"
                      ).pack(side="left")
         self.theme_var.trace_add("write", self._on_theme_change)
+
+        # 顶部菜单栏（文件/工具/设置/帮助）—— 需在 popup_var/theme_var 创建后挂载
+        self._build_menu()
 
         # === 底部固定控制按钮区（在 paned 之外，永远可见）===
         ctrl_frame = ttk.Frame(self.root, padding=(15, 8))
@@ -286,13 +288,12 @@ class BatchControlPanel:
         m_file = tk.Menu(menubar, tearoff=0)
         m_file.add_command(label="打开本地数据目录", command=self._open_data_dir)
         m_file.add_command(label="保存结果", command=self._save_results)
-        m_file.add_separator()
-        m_file.add_command(label="返回登录", command=self._on_back)
         menubar.add_cascade(label="文件(F)", menu=m_file)
 
         m_tool = tk.Menu(menubar, tearoff=0)
         m_tool.add_command(label="一键上传日志到服务器", accelerator="Ctrl+U",
                            command=self._open_upload)
+        m_tool.add_command(label="比对飞书生成重跑清单", command=self._open_compare_rounds)
         m_tool.add_command(label="知识库管理", command=self._open_kb_manager)
         menubar.add_cascade(label="工具(T)", menu=m_tool)
 
@@ -325,10 +326,33 @@ class BatchControlPanel:
         from .upload_dialog import UploadDialog
         UploadDialog(self.root)
 
+    def _open_compare_rounds(self):
+        """打开飞书跨轮比对，确认后把重跑清单填入待执行脚本列表"""
+        from .compare_dialog import CompareRoundsDialog
+        dlg = CompareRoundsDialog(self.root)
+        self.root.wait_window(dlg)
+        rerun = getattr(dlg, "selected_scripts", [])
+        if not rerun:
+            return
+
+        self._clear_scripts()
+        existing = set()
+        for item in rerun:
+            name = (item.get("script") or "").strip()
+            if name and name not in existing:
+                self.script_listbox.insert(tk.END, name)
+                existing.add(name)
+        self.current_scripts = list(self.script_listbox.get(0, tk.END))
+
+        self.log(f"已从飞书比对载入 {len(rerun)} 个重跑脚本到待执行列表", "success")
+        reasons = "；".join(f"{x['script']}({x['reason']})" for x in rerun)
+        if len(reasons) > 600:
+            reasons = reasons[:600] + "..."
+        self.log(f"重跑原因: {reasons}", "info")
+
     def _open_kb_manager(self):
-        """打开知识库管理窗口"""
-        from .kb_manager_dialog import show_manager_dialog
-        show_manager_dialog(self.root)
+        """打开飞书脚本分析知识库(网页)"""
+        webbrowser.open(FEISHU_KB_URL)
 
     def _show_about(self):
         messagebox.showinfo(

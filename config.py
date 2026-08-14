@@ -113,6 +113,9 @@ FEISHU_TCL_TABLE_ID = "tblXeYRs2gX0JpR9"
 # Python脚本知识库表格
 FEISHU_PYTHON_TABLE_ID = "tblmZ8ZSFYhhtPV1"
 
+# 飞书脚本分析知识库页面(多维表格) —— 知识库管理入口直接打开此链接
+FEISHU_KB_URL = "https://mah2eds8ab.feishu.cn/base/J1uobQuWfapKePsgR53c7BHnnxh"
+
 # 默认使用TCL表格(兼容旧代码)
 FEISHU_TABLE_ID = FEISHU_TCL_TABLE_ID
 

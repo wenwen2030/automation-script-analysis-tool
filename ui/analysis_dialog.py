@@ -3,6 +3,7 @@
 import os
 import re
 import threading
+import webbrowser
 import tkinter as tk
 import tkinter.ttk as ttk
 from tkinter import messagebox, simpledialog
@@ -18,6 +19,7 @@ from ..analysis.search_bar import SearchBar
 from ..analysis.source_viewer import SourceViewer
 from ..knowledge import match_knowledge, set_ssh_info as kb_set_ssh_info
 from .kb_add_dialog import show_add_dialog
+from ..config import FEISHU_KB_URL
 from ..analysis.highlighter import configure_tags as hl_configure_tags, highlight_text
 from ..analysis.config_extractor import extract_configs_by_step, format_steps_for_display
 from ..analysis.ai_chat import AiChatTab
@@ -562,15 +564,8 @@ class AnalysisDialog:
         self._start_analysis()
 
     def _add_to_kb(self):
-        """弹出增强版添加知识库对话框"""
-        # 根据脚本类型切换知识库表格
-        from ..knowledge.matcher import infer_script_type
-        from ..knowledge.storage import set_kb_table
-        script_type = infer_script_type(self.script_name)
-        set_kb_table(script_type)
-        
-        show_add_dialog(self.top, analysis=self._analysis,
-                        script_name=self.script_name, ssh_user=self.user)
+        """打开飞书脚本分析知识库(网页)"""
+        webbrowser.open(FEISHU_KB_URL)
 
     def _add_fail_to_kb(self, fail_context, idx):
         """针对单个失败点弹出添加知识库对话框(预填该失败点信息)"""
