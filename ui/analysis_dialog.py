@@ -26,7 +26,8 @@ from ..analysis.ai_chat import AiChatTab
 
 
 class AnalysisDialog:
-    def __init__(self, parent, host, user, password, monitor_dir, script_name):
+    def __init__(self, parent, host, user, password, monitor_dir, script_name,
+                 auto_analyze=True):
         self.parent = parent
         self.host = host
         self.user = user
@@ -34,13 +35,14 @@ class AnalysisDialog:
         self.monitor_dir = monitor_dir.rstrip("/")
         self.script_name = script_name
         self.log_file = f"{self.monitor_dir}/{script_name}.txt"
+        self.auto_analyze = auto_analyze
         self._analysis = None
         self._raw_text = ""
         self._closed = False
         self._analysis_generation = 0
 
         self.top = tk.Toplevel(parent)
-        self.top.title(f"失败分析 — {script_name}")
+        self.top.title("失败分析" if not script_name else f"失败分析 — {script_name}")
         self.top.geometry("1000x700")
         self.top.protocol("WM_DELETE_WINDOW", self._close)
         self.top.bind("<Destroy>", self._on_destroy, add="+")
@@ -49,7 +51,12 @@ class AnalysisDialog:
         self._build_ui()
         # 设置知识库的 SSH 连接信息（用于远程读写）
         kb_set_ssh_info(self.host, self.user, self.password)
-        self._start_analysis()
+        if self.auto_analyze and self.script_name:
+            self._start_analysis()
+        else:
+            # 菜单入口打开：先列出远程日志，由用户选择脚本
+            self.status_var.set("● 请从左侧日志列表选择脚本进行分析")
+            self._refresh_file_list()
 
     def _build_ui(self):
         container = ttk.Frame(self.top, padding=10)
@@ -61,7 +68,9 @@ class AnalysisDialog:
         self.header_script_var = tk.StringVar(value=f"脚本: {self.script_name}")
         ttk.Label(header, textvariable=self.header_script_var,
                   font=("Segoe UI", 10, "bold")).pack(side="left")
-        self.header_log_var = tk.StringVar(value=f"  日志: {self.log_file}")
+        self.header_log_var = tk.StringVar(
+            value="  日志: (未选择)" if not self.script_name
+            else f"  日志: {self.log_file}")
         ttk.Label(header, textvariable=self.header_log_var,
                   foreground="#888888", font=("Segoe UI", 9)).pack(side="left")
         self.status_var = tk.StringVar(value="● 正在下载并分析日志...")
@@ -115,10 +124,11 @@ class AnalysisDialog:
         self.nb = ttk.Notebook(right_frame)
         self.nb.pack(fill="both", expand=True)
 
-        # ---- 诊断摘要 ----
+        # ---- 分析结果 ----
         summary_tab = ttk.Frame(self.nb, padding=8)
         self.summary_text = tk.Text(
-            summary_tab, wrap=tk.WORD, bg="#1e1e1e", fg="#d4d4d4",
+            summary_tab, wrap=tk.WORD,
+            bg=theme.color("terminal_bg"), fg=theme.color("fg"),
             font=("Consolas", 10), state=tk.DISABLED,
             borderwidth=0, highlightthickness=0,
         )
@@ -126,17 +136,19 @@ class AnalysisDialog:
         self.summary_text.config(yscrollcommand=s_sb.set)
         self.summary_text.pack(side="left", fill="both", expand=True)
         s_sb.pack(side="left", fill="y")
-        self.summary_text.tag_configure("title", foreground="#dcdcaa", font=("Consolas", 11, "bold"))
-        self.summary_text.tag_configure("error", foreground="#f44747")
-        self.summary_text.tag_configure("ok", foreground="#6a9955")
-        self.summary_text.tag_configure("hint", foreground="#9cdcfe")
-        self.summary_text.tag_configure("lineno", foreground="#888888")
-        self.nb.add(summary_tab, text="  脚本日志分析  ")
+        self.summary_text.tag_configure("title", foreground=theme.color("accent"),
+                                        font=("Consolas", 11, "bold"))
+        self.summary_text.tag_configure("error", foreground=theme.color("danger"))
+        self.summary_text.tag_configure("ok", foreground=theme.color("success"))
+        self.summary_text.tag_configure("hint", foreground=theme.color("accent"))
+        self.summary_text.tag_configure("lineno", foreground=theme.color("muted"))
+        self.nb.add(summary_tab, text="  分析结果  ")
 
         # ---- 完整日志（含搜索框）----
         log_tab = ttk.Frame(self.nb, padding=8)
         self.log_text = tk.Text(
-            log_tab, wrap=tk.CHAR, bg="#1e1e1e", fg="#d4d4d4",
+            log_tab, wrap=tk.CHAR,
+            bg=theme.color("terminal_bg"), fg=theme.color("fg"),
             font=("Consolas", 9), state=tk.DISABLED,
             borderwidth=0, highlightthickness=0,
         )
@@ -169,7 +181,8 @@ class AnalysisDialog:
         # ---- 配置提取 ----
         cfg_tab = ttk.Frame(self.nb, padding=8)
         self.cfg_text = tk.Text(
-            cfg_tab, wrap=tk.NONE, bg="#1e1e1e", fg="#d4d4d4",
+            cfg_tab, wrap=tk.NONE,
+            bg=theme.color("terminal_bg"), fg=theme.color("fg"),
             font=("Consolas", 10), state=tk.DISABLED,
             borderwidth=0, highlightthickness=0,
         )
@@ -182,28 +195,39 @@ class AnalysisDialog:
         cfg_tab.rowconfigure(0, weight=1)
         cfg_tab.columnconfigure(0, weight=1)
         # 配置提取的高亮 tag
-        self.cfg_text.tag_configure("step_title", foreground="#dcdcaa", font=("Consolas", 10, "bold"))
-        self.cfg_text.tag_configure("sep", foreground="#555555")
-        self.cfg_text.tag_configure("marker", foreground="#9cdcfe", font=("Consolas", 10, "bold"))
-        self.cfg_text.tag_configure("cmd_set", foreground="#6a9955")
-        self.cfg_text.tag_configure("cmd_del", foreground="#f44747")
-        self.cfg_text.tag_configure("cmd_other", foreground="#d4d4d4")
-        self.cfg_text.tag_configure("cmd_view", foreground="#9cdcfe")
+        self.cfg_text.tag_configure("step_title", foreground=theme.color("accent"),
+                                    font=("Consolas", 10, "bold"))
+        self.cfg_text.tag_configure("sep", foreground=theme.color("muted"))
+        self.cfg_text.tag_configure("marker", foreground=theme.color("accent"),
+                                    font=("Consolas", 10, "bold"))
+        self.cfg_text.tag_configure("cmd_set", foreground=theme.color("success"))
+        self.cfg_text.tag_configure("cmd_del", foreground=theme.color("danger"))
+        self.cfg_text.tag_configure("cmd_other", foreground=theme.color("fg"))
+        self.cfg_text.tag_configure("cmd_view", foreground=theme.color("accent"))
         self.nb.add(cfg_tab, text="  配置提取  ")
 
-        # ---- AI 分析 ----
+        # ---- AI 分析（独立标签页，与配置提取同一栏）----
         self.ai_chat = AiChatTab(
             self.nb,
             get_log_fn=lambda: getattr(self, "_raw_text", ""),
             get_script_name_fn=lambda: self.script_name,
         )
         self.nb.add(self.ai_chat, text="  AI 分析  ")
+        try:
+            self.ai_chat._load_chat_history()
+            self.ai_chat._history_loaded = True
+        except Exception:
+            pass
 
         # 监听标签页切换,在切换到AI分析标签时加载历史对话
         self.nb.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
         # 快捷键只绑定当前分析窗口,随Toplevel销毁自动失效。
         self.top.bind("<Control-f>", lambda e: self._handle_ctrl_f())
+        self.top.bind("<Control-r>", lambda e: self._start_analysis())
+        for i in range(1, 6):
+            self.top.bind(f"<Control-Key-{i}>",
+                          lambda e, n=i - 1: self._select_tab(n))
         self.top.bind("<Control-s>", lambda e: self._handle_ctrl_s())
 
         main_paned.add(right_frame, weight=3)
@@ -271,12 +295,21 @@ class AnalysisDialog:
     def _on_tab_changed(self, event):
         """标签页切换事件处理"""
         try:
-            current_tab = self.nb.index(self.nb.select())
-            # AI分析标签是第5个(index=4)
-            if current_tab == 4 and not self.ai_chat._history_loaded:
+            # AI 分析是独立标签页，首次进入时加载历史对话
+            if (self.nb.index(self.nb.select()) == self.nb.index(self.ai_chat)
+                    and not self.ai_chat._history_loaded):
                 self.ai_chat._load_chat_history()
                 self.ai_chat._history_loaded = True
         except Exception:
+            pass
+
+    def _select_tab(self, index):
+        """按索引切换标签页（Ctrl+1..5）"""
+        try:
+            count = len(self.nb.tabs())
+            if 0 <= index < count:
+                self.nb.select(index)
+        except tk.TclError:
             pass
 
     # ---- 分析逻辑 ----
@@ -386,7 +419,7 @@ class AnalysisDialog:
             self.summary_text.insert(tk.END, f"测试描述: {a['meta']['description']}\n")
         self.summary_text.insert(tk.END, "\n")
 
-        if a["failures"] or a.get("fail_contexts"):
+        if a.get("fail_contexts"):
             # 每个 fail 点的详细信息：按 Step 分组(疑似同根因) + 定位跳转 + 各自 Expected/Got
             fail_contexts = a.get("fail_contexts", [])
             self.summary_text.insert(

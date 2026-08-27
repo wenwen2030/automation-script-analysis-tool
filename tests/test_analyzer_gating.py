@@ -42,6 +42,43 @@ def test_fail_log_still_matches_kb(monkeypatch):
     assert "已知问题" in result["summary"]
 
 
+def test_pass_log_with_fail_word_has_no_failure_points():
+    # PASS 日志里步骤描述含 "login fail"（负向用例），不应产生失败点
+    log = (
+        "12:40:10 [line:59] #Proc -- ::::::Step 1.2: Login ldap user,login fail\n"
+        "12:40:12 [line:108] #Proc -- script finished: pass\n"
+    )
+    result = analyze(log, script_name="LDAP_01_08")
+    assert result["result"] == "pass"
+    assert result["failures"] == []
+    assert result["fail_contexts"] == []
+
+
+def test_fail_log_requires_proc_fail_marker():
+    # 只有 "script finished: fail"，但没有 #Proc -- Fail: 判定行 → 不产生失败点
+    log = (
+        "12:40:10 [line:59] #Proc -- ::::::Step 1.2: Login ldap user,login fail\n"
+        "12:40:12 [line:108] #Proc -- script finished: fail\n"
+    )
+    result = analyze(log, script_name="X_01")
+    assert result["result"] == "fail"
+    assert result["failures"] == []
+    assert result["fail_contexts"] == []
+
+
+def test_fail_log_proc_fail_marker_creates_failure_points():
+    log = (
+        "13:06:28 [line:178] #Proc -- Fail: {Fail to check -userDefinedStat1 of Port: <1,10,3>, Expect: <10 ~ 10> Got: <0>}\n"
+        "13:06:30 [line:212] #Proc -- fail\n"
+        "13:06:30 [line:456] #Proc -- ZMessage to harness: script finished: fail \"\"\n"
+    )
+    result = analyze(log, script_name="DhcpRelay_01_04")
+    assert result["result"] == "fail"
+    assert len(result["failures"]) == 1
+    assert result["fail_contexts"]
+    assert "Fail to check" in result["fail_contexts"][0]["phenomenon"]
+
+
 def test_normalize_log_lines():
     # CRLF 与单独 CR 都应归一化为 LF, 保证 Tk 行号与 analyzer 行号一致
     assert normalize_log_lines("a\r\nb\rc\nd") == "a\nb\nc\nd"

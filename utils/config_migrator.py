@@ -62,6 +62,7 @@ def get_config_files():
         "last_results.json",
         "login_settings.json",
         "ssh_terminal_settings.json",
+        "picos_upgrade_settings.json",
         ".skip_version",
         ".update_cache",
     ]

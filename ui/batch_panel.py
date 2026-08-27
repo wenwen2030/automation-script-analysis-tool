@@ -12,8 +12,7 @@ import paramiko
 
 from .. import theme
 from .analysis_dialog import AnalysisDialog
-from ..config import MAX_RETRY
-from ..config import FEISHU_KB_URL
+from ..config import MAX_RETRY, FEISHU_KB_URL, APP_VERSION
 from ..execution.monitor import monitor
 from .ssh_terminal import SshTerminal, SshTerminalContainer
 from ..utils import get_data_dir, show_popup
@@ -26,7 +25,9 @@ class BatchControlPanel:
     def __init__(self, host, user, password, monitor_dir, popup_enabled,
                  automation_cmd, dut_name, initial_scripts,
                  dut_ip="", dut_user="admin", dut_pass="pica8", max_retry=MAX_RETRY,
-                 dut_devices=None, feishu_spreadsheet_token="", feishu_sheet_id=""):
+                 dut_devices=None, feishu_spreadsheet_token="", feishu_sheet_id="",
+                 editable_scripts=True, panel_title="批量跑控制面板",
+                 result_store_name="last_results.json"):
         self.host = host
         self.user = user
         self.password = password
@@ -41,6 +42,9 @@ class BatchControlPanel:
         self.max_retry = max(1, int(max_retry))
         self.feishu_spreadsheet_token = feishu_spreadsheet_token
         self.feishu_sheet_id = feishu_sheet_id
+        self.editable_scripts = editable_scripts
+        self.panel_title = panel_title
+        self.result_store_name = result_store_name
 
         self.stop_event = threading.Event()
         self.worker_thread = None
@@ -48,17 +52,19 @@ class BatchControlPanel:
         self.current_start_time = None
         self.timer_id = None
         self.current_script_name = None
+        self.picos_upgrade_dialog = None
 
         # 返回上一界面标记，由 __main__ 检测
         self.go_back = False
         # 关闭时当前的脚本列表快照（供返回登录界面后恢复）
         self.current_scripts = list(initial_scripts)
+        self._script_status = {}  # 脚本名 -> waiting/running/pass/fail/unsupported/stopped
 
         self._build_gui(initial_scripts)
 
     def _build_gui(self, initial_scripts):
         self.root = tk.Tk()
-        self.root.title("批量跑控制面板")
+        self.root.title(self.panel_title)
         self.root.geometry("1400x800")
         self.root.resizable(True, True)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -79,7 +85,7 @@ class BatchControlPanel:
 
         self.current_var = tk.StringVar(value="")
         ttk.Label(header, textvariable=self.current_var,
-                  foreground="#0078d4", font=("Segoe UI", 9)).pack(side="left", padx=15)
+                  foreground=theme.color("accent"), font=("Segoe UI", 9)).pack(side="left", padx=15)
 
         # 主题切换 + 弹窗通知
         theme_frame = ttk.Frame(header)
@@ -91,14 +97,27 @@ class BatchControlPanel:
                         command=self._on_popup_toggle).pack(side="left", padx=(0, 12))
 
         ttk.Label(theme_frame, text="主题:").pack(side="left", padx=(0, 4))
-        self.theme_var = tk.StringVar(value=theme.get_current())
+        self.theme_var = tk.StringVar(value=theme.get_label())
         ttk.Combobox(theme_frame, textvariable=self.theme_var,
-                     values=["light", "dark"], width=6, state="readonly"
+                     values=[theme.get_label(n) for n in theme.THEME_NAMES],
+                     width=10, state="readonly"
                      ).pack(side="left")
         self.theme_var.trace_add("write", self._on_theme_change)
 
         # 顶部菜单栏（文件/工具/设置/帮助）—— 需在 popup_var/theme_var 创建后挂载
         self._build_menu()
+
+        # === 底部统一状态栏（先 pack，保证在控制按钮下方）===
+        status_bar = ttk.Frame(self.root, padding=(15, 2))
+        status_bar.pack(side="bottom", fill="x")
+        self.sb_status_var = tk.StringVar(value="就绪")
+        ttk.Label(status_bar, textvariable=self.sb_status_var,
+                  font=("Segoe UI", 9, "bold")).pack(side="left")
+        self.sb_info_var = tk.StringVar(
+            value=f"服务器: {self.host}  用户: {self.user}  "
+                  f"主题: {theme.get_label()}  v{APP_VERSION}")
+        ttk.Label(status_bar, textvariable=self.sb_info_var,
+                  foreground=pal["muted"]).pack(side="right")
 
         # === 底部固定控制按钮区（在 paned 之外，永远可见）===
         ctrl_frame = ttk.Frame(self.root, padding=(15, 8))
@@ -119,6 +138,7 @@ class BatchControlPanel:
         main_paned = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
         main_paned.pack(padx=12, pady=(0, 8), fill="both", expand=True)
         self.main_paned = main_paned
+        main_paned.bind("<ButtonRelease-1>", self._save_sash_position)
 
         # 设置整窗最小尺寸，避免拖太小让按钮被遮住
         self.root.minsize(900, 560)
@@ -127,7 +147,12 @@ class BatchControlPanel:
         left_paned = ttk.PanedWindow(main_paned, orient=tk.VERTICAL)
 
         # 左上：待执行脚本列表
-        list_frame = ttk.LabelFrame(left_paned, text="  待执行脚本（可拖拽排序）  ", padding=8)
+        list_title = (
+            "  待执行脚本（可拖拽排序）  "
+            if self.editable_scripts
+            else "  待执行脚本  "
+        )
+        list_frame = ttk.LabelFrame(left_paned, text=list_title, padding=8)
 
         lb_frame = ttk.Frame(list_frame)
         lb_frame.pack(fill="both", expand=True)
@@ -153,7 +178,8 @@ class BatchControlPanel:
         self._drag_data = {"y": 0, "index": None, "dragging": False}
 
         input_frame = ttk.Frame(list_frame)
-        input_frame.pack(fill="x", pady=(8, 3))
+        if self.editable_scripts:
+            input_frame.pack(fill="x", pady=(8, 3))
         # 按钮列先 pack 在右边，固定宽度；输入框填充剩余
         btn_col = ttk.Frame(input_frame)
         btn_col.pack(side="right", padx=4)
@@ -170,7 +196,8 @@ class BatchControlPanel:
         self.script_input_text.pack(side="left", padx=2, fill="both", expand=True)
 
         move_frame = ttk.Frame(list_frame)
-        move_frame.pack(pady=4)
+        if self.editable_scripts:
+            move_frame.pack(pady=4)
         ttk.Button(move_frame, text="↑ 上移", width=10, command=self._move_up).pack(side="left", padx=5)
         ttk.Button(move_frame, text="↓ 下移", width=10, command=self._move_down).pack(side="left", padx=5)
 
@@ -191,11 +218,8 @@ class BatchControlPanel:
         self.result_tree.column("result", width=95, minwidth=80, anchor="center")
         self.result_tree.column("duration", width=70, minwidth=50, anchor="center")
 
-        self.result_tree.tag_configure("pass", foreground="#1aaa55")
-        self.result_tree.tag_configure("fail", foreground="#e53935")
-        self.result_tree.tag_configure("unsupported", foreground="#d9822b")
-        self.result_tree.tag_configure("running", foreground="#0078d4")
-        self.result_tree.tag_configure("stopped", foreground="#888888")
+        # 状态颜色在 _configure_colors 中按主题统一配置
+        self._configure_colors()
 
         res_scrollbar = ttk.Scrollbar(tree_container, orient=tk.VERTICAL, command=self.result_tree.yview)
         self.result_tree.config(yscrollcommand=res_scrollbar.set)
@@ -215,8 +239,12 @@ class BatchControlPanel:
         self.result_tree.bind("<Delete>", lambda e: self._delete_selected_results())
 
         self.stats_var = tk.StringVar(
-            value="PASS: 0    FAIL: 0    UNSUPPORTED: 0    总计: 0"
+            value="PASS: 0 (0%)    FAIL: 0    UNSUPPORTED: 0    总计: 0"
         )
+        progress_row = ttk.Frame(result_frame)
+        progress_row.pack(pady=(6, 0), fill="x")
+        self.pass_progress = ttk.Progressbar(progress_row, maximum=100, value=0)
+        self.pass_progress.pack(side="left", fill="x", expand=True)
         stats_frame = ttk.Frame(result_frame)
         stats_frame.pack(pady=(8, 0), fill="x")
         ttk.Label(stats_frame, textvariable=self.stats_var,
@@ -227,9 +255,6 @@ class BatchControlPanel:
         self._stats_btn_delete = ttk.Button(stats_frame, text="删除选中",
                                             command=self._delete_selected_results)
         self._stats_btn_delete.pack(side="right", padx=1)
-        self._stats_btn_summary = ttk.Button(stats_frame, text="汇总报告",
-                                             command=self._generate_summary_html)
-        self._stats_btn_summary.pack(side="right", padx=1)
         # 监听宽度变化,自适应按钮文字
         stats_frame.bind("<Configure>", self._adapt_stats_buttons)
 
@@ -248,9 +273,9 @@ class BatchControlPanel:
         log_tab = ttk.Frame(self.bottom_nb, padding=4)
         self.log_text = tk.Text(
             log_tab, wrap=tk.WORD,
-            bg="#1e1e1e", fg="#d4d4d4",
+            bg=theme.color("terminal_bg"), fg=theme.color("fg"),
             font=("Consolas", 9), state=tk.DISABLED,
-            insertbackground="#d4d4d4",
+            insertbackground=theme.color("fg"),
             borderwidth=0, highlightthickness=0,
         )
         log_scrollbar = ttk.Scrollbar(log_tab, orient=tk.VERTICAL, command=self.log_text.yview)
@@ -258,10 +283,6 @@ class BatchControlPanel:
         self.log_text.pack(side="left", fill="both", expand=True)
         log_scrollbar.pack(side="left", fill="y")
 
-        self.log_text.tag_configure("info", foreground="#d4d4d4")
-        self.log_text.tag_configure("success", foreground="#6a9955")
-        self.log_text.tag_configure("error", foreground="#f44747")
-        self.log_text.tag_configure("highlight", foreground="#dcdcaa")
 
         self.bottom_nb.add(log_tab, text="  执行日志  ")
 
@@ -280,6 +301,15 @@ class BatchControlPanel:
         self.root.update_idletasks()
         theme.apply(self.root)
 
+        # tag 颜色必须在 theme apply 之后统一配置，否则会被主题覆盖
+        self._configure_colors()
+
+        # 分割线按比例（左右 2:5，或用户保存值）：窗口完成布局后应用两次，确保生效
+        self.root.after(300, self._apply_sash_ratio)
+        self.root.after(1200, self._apply_sash_ratio)
+        # 恢复上次的执行结果
+        self._load_results()
+
     # ---- 菜单栏 ----
 
     def _build_menu(self):
@@ -293,7 +323,11 @@ class BatchControlPanel:
         m_tool = tk.Menu(menubar, tearoff=0)
         m_tool.add_command(label="一键上传日志到服务器", accelerator="Ctrl+U",
                            command=self._open_upload)
+        m_tool.add_command(label="PicOS版本升级...", command=self._open_picos_upgrade)
         m_tool.add_command(label="比对飞书生成重跑清单", command=self._open_compare_rounds)
+        m_tool.add_command(label="失败分析", command=self._open_failure_analysis)
+        m_tool.add_separator()
+        m_tool.add_command(label="汇总报告", command=self._open_summary_report)
         m_tool.add_command(label="知识库管理", command=self._open_kb_manager)
         menubar.add_cascade(label="工具(T)", menu=m_tool)
 
@@ -326,6 +360,34 @@ class BatchControlPanel:
         from .upload_dialog import UploadDialog
         UploadDialog(self.root)
 
+    def _open_picos_upgrade(self):
+        """打开PicOS版本升级对话框."""
+        from .picos_upgrade_dialog import PicOSUpgradeDialog
+        existing = self.picos_upgrade_dialog
+        if existing and not existing.closed:
+            try:
+                existing.win.deiconify()
+                existing.win.lift()
+                existing.win.focus_force()
+                return
+            except tk.TclError:
+                self.picos_upgrade_dialog = None
+        devices = self.dut_devices
+        if not devices and self.dut_ip:
+            devices = [{"role": "DUT1", "ip": self.dut_ip}]
+        if not devices:
+            messagebox.showwarning(
+                "未配置交换机", "请先在登录界面配置至少一台DUT设备", parent=self.root
+            )
+            return
+        self.picos_upgrade_dialog = PicOSUpgradeDialog(
+            self.root,
+            devices=devices,
+            dut_user=self.dut_user,
+            dut_password=self.dut_pass,
+            log_callback=self.log,
+        )
+
     def _open_compare_rounds(self):
         """打开飞书跨轮比对，确认后把重跑清单填入待执行脚本列表"""
         from .compare_dialog import CompareRoundsDialog
@@ -350,6 +412,18 @@ class BatchControlPanel:
             reasons = reasons[:600] + "..."
         self.log(f"重跑原因: {reasons}", "info")
 
+    def _open_failure_analysis(self):
+        """打开失败分析窗口（从左侧日志列表选择脚本）"""
+        AnalysisDialog(
+            parent=self.root,
+            host=self.host,
+            user=self.user,
+            password=self.password,
+            monitor_dir=self.monitor_dir,
+            script_name="",
+            auto_analyze=False,
+        )
+
     def _open_kb_manager(self):
         """打开飞书脚本分析知识库(网页)"""
         webbrowser.open(FEISHU_KB_URL)
@@ -367,28 +441,21 @@ class BatchControlPanel:
             "快捷键说明",
             "Ctrl+U  一键上传日志到服务器\n"
             "Ctrl+F  分析窗口内搜索日志\n"
-            "Ctrl+S  分析窗口内保存/导出",
+            "Ctrl+S  分析窗口内保存/导出\n"
+            "Ctrl+R  分析窗口内重新分析\n"
+            "Ctrl+1~5  分析窗口切换标签页",
             parent=self.root,
         )
-
-        # tag_configure 必须在 theme apply 之后，否则会被主题覆盖
-        self.result_tree.tag_configure("pass", foreground="#1aaa55")
-        self.result_tree.tag_configure("fail", foreground="#e53935")
-        self.result_tree.tag_configure("unsupported", foreground="#d9822b")
-        self.result_tree.tag_configure("running", foreground="#0078d4")
-        self.result_tree.tag_configure("stopped", foreground="#888888")
-
-        # 设置初始分割位置：左侧占 25%，右侧占 75%
-        self.root.after(100, self._set_initial_sash)
-        # 恢复上次的执行结果
-        self._load_results()
 
     def _on_popup_toggle(self):
         self.popup_enabled = self.popup_var.get()
 
     def _on_theme_change(self, *_):
-        new_theme = self.theme_var.get()
-        theme.set_current(new_theme)
+        label = self.theme_var.get()
+        for name in theme.THEME_NAMES:
+            if theme.get_label(name) == label:
+                theme.set_current(name)
+                break
         theme.apply(self.root)
         pal = theme.palette()
         for widget in (self.script_listbox, self.script_input_text):
@@ -397,16 +464,93 @@ class BatchControlPanel:
                 selectbackground=pal["select_bg"],
                 selectforeground=pal["select_fg"],
             )
-
-    def _set_initial_sash(self):
-        """设置左右分割的初始位置（左侧 30%）"""
+        self._configure_colors()
         try:
-            total_width = self.root.winfo_width()
-            if total_width > 100:
-                # 左侧占 30%
-                self.main_paned.sashpos(0, int(total_width * 0.25))
+            self.sb_info_var.set(
+                f"服务器: {self.host}  用户: {self.user}  "
+                f"主题: {theme.get_label()}  v{APP_VERSION}")
+        except tk.TclError:
+            pass
+
+    def _apply_sash_ratio(self, event=None):
+        """窗口完成布局/缩放后，将分割线设为目标比例（2:5 或用户保存值）"""
+        try:
+            w = self.main_paned.winfo_width()
+            if w < 100:
+                return
+            saved = self._load_sash_position()
+            target = int(saved) if saved else int(w * 2 / 7)
+            self.main_paned.sashpos(0, target)
         except Exception:
             pass
+
+    def _ui_settings_path(self):
+        import os
+        return os.path.join(str(get_data_dir()), "ui_settings.json")
+
+    def _load_sash_position(self):
+        """读取上次保存的分割线位置"""
+        try:
+            import json
+            with open(self._ui_settings_path(), "r", encoding="utf-8") as f:
+                return json.load(f).get("sash_pos", 0)
+        except Exception:
+            return 0
+
+    def _save_sash_position(self, event=None):
+        """保存当前分割线位置（保留其他 UI 设置，如不再提醒标记）"""
+        try:
+            import json
+            settings = self._load_ui_settings()
+            settings["sash_pos"] = int(self.main_paned.sashpos(0))
+            with open(self._ui_settings_path(), "w", encoding="utf-8") as f:
+                json.dump(settings, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def _mark_script_status(self, script_name, status):
+        """记录脚本状态并刷新待执行列表着色"""
+        if not script_name:
+            return
+        self._script_status[script_name] = status
+        self._apply_listbox_status()
+
+    def _apply_listbox_status(self):
+        """按状态给待执行脚本列表着色（等待/运行中/通过/失败/停止）"""
+        pal = theme.palette()
+        colors = {
+            "waiting": pal["fg"],
+            "running": pal["accent"],
+            "pass": pal["success"],
+            "fail": pal["danger"],
+            "unsupported": pal["warning"],
+            "stopped": pal["muted"],
+        }
+        try:
+            for i, name in enumerate(self.script_listbox.get(0, tk.END)):
+                status = self._script_status.get(name, "waiting")
+                self.script_listbox.itemconfig(
+                    i, foreground=colors.get(status, pal["fg"]))
+        except tk.TclError:
+            pass
+
+    def _configure_colors(self):
+        """按当前主题配置非 ttk 控件与 tag 颜色（主题切换时重新调用）"""
+        pal = theme.palette()
+        try:
+            self.log_text.configure(bg=theme.color("terminal_bg"), fg=pal["fg"],
+                                    insertbackground=pal["fg"])
+            self.log_text.tag_configure("info", foreground=pal["fg"])
+            self.log_text.tag_configure("success", foreground=theme.color("success"))
+            self.log_text.tag_configure("error", foreground=theme.color("danger"))
+            self.log_text.tag_configure("highlight", foreground=theme.color("accent"))
+        except (tk.TclError, AttributeError):
+            pass
+        self.result_tree.tag_configure("pass", foreground=theme.color("success"))
+        self.result_tree.tag_configure("fail", foreground=theme.color("danger"))
+        self.result_tree.tag_configure("unsupported", foreground=theme.color("warning"))
+        self.result_tree.tag_configure("running", foreground=theme.color("accent"))
+        self.result_tree.tag_configure("stopped", foreground=theme.color("muted"))
 
     def _show_result_menu(self, event):
         """右键执行结果项时弹出菜单"""
@@ -575,6 +719,9 @@ class BatchControlPanel:
         self.start_btn.config(state=tk.DISABLED)
         self.stop_btn.config(state=tk.NORMAL)
         self.status_var.set("● 执行中...")
+        self.sb_status_var.set("执行中...")
+        self._script_status = {s: "waiting" for s in self.script_listbox.get(0, tk.END)}
+        self._apply_listbox_status()
         self.worker_thread = threading.Thread(target=self._batch_worker, daemon=True)
         self.worker_thread.start()
         self._poll_worker()
@@ -584,6 +731,7 @@ class BatchControlPanel:
             return
         self.stop_event.set()
         self.status_var.set("○ 正在停止...")
+        self.sb_status_var.set("正在停止...")
         self.stop_btn.config(state=tk.DISABLED)
         threading.Thread(target=self._kill_remote, daemon=True).start()
 
@@ -805,6 +953,8 @@ class BatchControlPanel:
                     self.result_tree.set(self.running_item_id, "script"),
                     result_upper, time_str
                 ), tags=(tag,))
+                script_name = self.result_tree.set(self.running_item_id, "script")
+                self._mark_script_status(script_name, tag)
                 self.running_item_id = None
                 self.current_start_time = None
                 self._update_stats()
@@ -815,31 +965,32 @@ class BatchControlPanel:
         try:
             width = event.width if event else 300
             if width >= 350:
-                self._stats_btn_summary.config(text="汇总报告")
                 self._stats_btn_delete.config(text="删除选中")
                 self._stats_btn_clear.config(text="清空结果")
             else:
-                self._stats_btn_summary.config(text="汇总")
                 self._stats_btn_delete.config(text="删除")
                 self._stats_btn_clear.config(text="清空")
         except Exception:
             pass
 
     def _update_stats(self):
-        pass_count = fail_count = unsupported_count = total = 0
+        pass_count = fail_count = unsupported_count = 0
         for item_id in self.result_tree.get_children():
             result = self.result_tree.set(item_id, "result")
             if result == "PASS":
                 pass_count += 1
-                total += 1
             elif result == "UNSUPPORTED":
                 unsupported_count += 1
-                total += 1
             elif result in ("FAIL", "ERRSCRIPT", "UNKNOWN", "中断", "UNDEFINED"):
                 fail_count += 1
-                total += 1
+        total = pass_count + fail_count + unsupported_count
+        ratio = int(pass_count / total * 100) if total else 0
+        try:
+            self.pass_progress["value"] = ratio
+        except tk.TclError:
+            pass
         self.stats_var.set(
-            f"PASS: {pass_count}    FAIL: {fail_count}    "
+            f"PASS: {pass_count} ({ratio}%)    FAIL: {fail_count}    "
             f"UNSUPPORTED: {unsupported_count}    总计: {total}"
         )
 
@@ -863,6 +1014,78 @@ class BatchControlPanel:
         """SSH连接服务器,扫描monitor_dir下所有日志,生成bws汇总HTML"""
         self.log("生成汇总报告...", "highlight")
         threading.Thread(target=self._gen_html_worker, daemon=True).start()
+
+    def _open_summary_report(self):
+        """工具菜单入口：首次使用弹功能说明，确认后生成汇总报告"""
+        settings = self._load_ui_settings()
+        if not settings.get("summary_intro_done"):
+            if not self._show_summary_intro():
+                return
+        self._generate_summary_html()
+
+    def _show_summary_intro(self):
+        """汇总报告功能说明弹窗，可选"不再提醒"（本地持久化）"""
+        result = {"proceed": False}
+        dlg = tk.Toplevel(self.root)
+        dlg.title("汇总报告功能说明")
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        dlg.geometry("500x330")
+        pal = theme.palette()
+
+        frame = ttk.Frame(dlg, padding=15)
+        frame.pack(fill="both", expand=True)
+
+        ttk.Label(frame, text="汇总报告功能说明",
+                  font=("Segoe UI", 12, "bold")).pack(anchor="w", pady=(0, 10))
+        ttk.Label(frame, justify="left", wraplength=460, text=(
+            "该功能会 SSH 连接当前服务器，扫描执行目录下的所有日志文件，\n"
+            "汇总每个脚本的 状态(PASS/FAIL/UNSUPPORTED...)、标题、\n"
+            "耗时、维护人等信息，生成一份 bws 汇总 HTML 报告。\n\n"
+            "适合在一轮批量执行结束后，快速总览整体结果。\n"
+            "生成后可在服务器上打开 HTML 查看。"
+        )).pack(anchor="w", fill="x")
+
+        self._intro_no_remind = tk.BooleanVar(value=False)
+        ttk.Checkbutton(frame, text="不再提醒",
+                        variable=self._intro_no_remind).pack(anchor="w", pady=(12, 0))
+
+        btn_row = ttk.Frame(frame)
+        btn_row.pack(side="bottom", fill="x", pady=(10, 0))
+        ttk.Button(btn_row, text="取消", width=10,
+                   command=dlg.destroy).pack(side="right", padx=4)
+        ttk.Button(btn_row, text="知道了，继续", style="Accent.TButton",
+                   command=lambda: self._intro_confirm(dlg, result)).pack(side="right", padx=4)
+
+        self.root.wait_window(dlg)
+        return result["proceed"]
+
+    def _intro_confirm(self, dlg, result):
+        """功能说明弹窗"继续"：勾选不再提醒则本地持久化"""
+        if self._intro_no_remind.get():
+            settings = self._load_ui_settings()
+            settings["summary_intro_done"] = True
+            self._save_ui_settings(settings)
+        result["proceed"] = True
+        dlg.destroy()
+
+    def _load_ui_settings(self):
+        """读取本地 UI 设置（data/ui_settings.json）"""
+        try:
+            import json
+            with open(self._ui_settings_path(), "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            return {}
+
+    def _save_ui_settings(self, data):
+        """保存本地 UI 设置（data/ui_settings.json）"""
+        try:
+            import json
+            with open(self._ui_settings_path(), "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
 
     def _gen_html_worker(self):
         """后台生成汇总HTML"""
@@ -1062,6 +1285,7 @@ class BatchControlPanel:
             script_name = self._take_next_script()
             if script_name is None:
                 break
+            self.root.after(0, lambda n=script_name: self._mark_script_status(n, "running"))
 
             idx += 1
             self._update_status(f"正在执行: {script_name}")
@@ -1134,6 +1358,7 @@ class BatchControlPanel:
 
         self._update_status("")
         self._stop_timer()
+        self.root.after(0, lambda: self.sb_status_var.set("执行完成"))
 
     def _run_one(self, script_name):
         self.current_script_name = script_name
@@ -1190,11 +1415,26 @@ class BatchControlPanel:
         self.current_script_name = None
         return result
 
+    def _shutdown_upgrade_dialog(self):
+        """安全停止升级调度;写盘阶段禁止关闭主窗口."""
+        dialog = self.picos_upgrade_dialog
+        if not dialog or dialog.closed:
+            return True
+        if not dialog.shutdown(prompt=True):
+            return False
+        self.picos_upgrade_dialog = None
+        return True
+
     def _on_back(self):
         """返回登录界面：如果有任务在跑则确认，停止后退出当前面板"""
-        if self.worker_thread and self.worker_thread.is_alive():
-            if not messagebox.askyesno("确认返回", "脚本正在执行中，返回登录界面将停止执行，确定吗？"):
-                return
+        script_running = bool(self.worker_thread and self.worker_thread.is_alive())
+        if script_running and not messagebox.askyesno(
+            "确认返回", "脚本正在执行中，返回登录界面将停止执行，确定吗？"
+        ):
+            return
+        if not self._shutdown_upgrade_dialog():
+            return
+        if script_running:
             self.stop_event.set()
             # 等待线程退出，最多等 2 秒
             self.worker_thread.join(timeout=2)
@@ -1222,7 +1462,7 @@ class BatchControlPanel:
             duration = self.result_tree.set(item_id, "duration")
             results.append({"script": script, "result": result, "duration": duration})
         try:
-            path = _os.path.join(str(get_data_dir()), "last_results.json")
+            path = _os.path.join(str(get_data_dir()), self.result_store_name)
             with open(path, "w", encoding="utf-8") as f:
                 _json.dump(results, f, ensure_ascii=False, indent=2)
             print(f"[save_results] saved {len(results)} items to {path}")
@@ -1234,7 +1474,7 @@ class BatchControlPanel:
         import json as _json
         import os as _os
         try:
-            path = _os.path.join(str(get_data_dir()), "last_results.json")
+            path = _os.path.join(str(get_data_dir()), self.result_store_name)
             if not _os.path.exists(path):
                 print(f"[load_results] not found: {path}")
                 return
@@ -1255,13 +1495,19 @@ class BatchControlPanel:
                                         values=(r["script"], result, r["duration"]),
                                         tags=(tag,))
             self._update_stats()
+            self._update_stats()
         except Exception as e:
             print(f"[load_results] ERROR: {e}")
 
     def _on_close(self):
-        if self.worker_thread and self.worker_thread.is_alive():
-            if not messagebox.askyesno("确认退出", "脚本正在执行中，确定要退出吗？"):
-                return
+        script_running = bool(self.worker_thread and self.worker_thread.is_alive())
+        if script_running and not messagebox.askyesno(
+            "确认退出", "脚本正在执行中，确定要退出吗？"
+        ):
+            return
+        if not self._shutdown_upgrade_dialog():
+            return
+        if script_running:
             self.stop_event.set()
         self._stop_timer()
         # 保存执行结果

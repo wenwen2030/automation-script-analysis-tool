@@ -95,6 +95,7 @@ DEFAULT_DUT_NAME = "N8550-64C_DUT7"
 DEFAULT_DUT_IP = ""
 DEFAULT_DUT_USER = "admin"
 DEFAULT_DUT_PASS = "pica8"
+DEFAULT_PYTHON_DIR = "/home/Ableson.Niu/automation_python"
 
 # DeepSeek API 配置
 DEEPSEEK_API_KEY = get_secret("DEEPSEEK_API_KEY", "")
@@ -129,7 +130,7 @@ KB_REMOTE_PASS = get_secret("KB_REMOTE_PASS", "pica8")
 KB_REMOTE_DIR = "/home/pica8/Log/Ableson.Niu/knowledge_base"
 
 # 版本信息
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.3.0"
 GITHUB_REPO = "wenwen2030/automation-script-analysis-tool"
 
 
@@ -270,6 +271,38 @@ class ConfigManager:
     @last_results.setter
     def last_results(self, value):
         self.save_json_config("last_results.json", value, data_dir=True)
+
+    @property
+    def picos_upgrade_settings(self):
+        """PicOS版本升级的非敏感设置."""
+        defaults = {
+            "server_host": "10.10.50.22",
+            "server_user": "pica8",
+            "directory": "/tftp/build/daily",
+            "pattern": "*.bin",
+            "mode": "upgrade2",
+            "access_mode": "ssh",
+            "temp_dir": "/cftmp",
+            "management_vrf": False,
+            "log_enabled": True,
+            "log_directory": r"D:\Kiro\test_logs",
+            "target_devices": None,
+            "console_devices": {},
+            "reboot_timeout": 1800,
+            "schedule_enabled": False,
+            "schedule_time": "08:00",
+            "schedule_catch_up": True,
+        }
+        saved = self.load_json_config(
+            "picos_upgrade_settings.json", {}, data_dir=True
+        )
+        if not isinstance(saved, dict):
+            return defaults
+        return {**defaults, **saved}
+
+    @picos_upgrade_settings.setter
+    def picos_upgrade_settings(self, value):
+        self.save_json_config("picos_upgrade_settings.json", value, data_dir=True)
 
 
 # 全局配置管理器实例

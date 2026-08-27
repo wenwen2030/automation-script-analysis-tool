@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+import threading
 import tkinter as tk
 from tkinter import ttk, messagebox
 
@@ -12,7 +13,12 @@ from ..config import (
     DEFAULT_HOST, DEFAULT_USER, DEFAULT_PASS, DEFAULT_DIR,
     DEFAULT_AUTOMATION_CMD, DEFAULT_DUT_NAME,
     DEFAULT_DUT_IP, DEFAULT_DUT_USER, DEFAULT_DUT_PASS,
-    MAX_RETRY,
+    DEFAULT_PYTHON_DIR, MAX_RETRY,
+)
+from ..execution.python_runner import (
+    build_pytest_command,
+    find_remote_python_scripts,
+    normalize_script_name,
 )
 
 
@@ -53,13 +59,17 @@ class LoginDialog:
     def __init__(self, master, initial_scripts=None):
         self.top = tk.Toplevel(master)
         self.top.title("测试脚本工具")
-        self.top.resizable(False, False)
+        self.top.resizable(True, True)
+        self.top.minsize(700, 620)
+        self.top.geometry("760x800")
         self.top.protocol("WM_DELETE_WINDOW", self._on_cancel)
         self._result = None
 
         self._set_icon(self.top)
 
         saved = _load_settings()
+        self._history_hosts = saved.get("history_hosts", []) or []
+        self._history_users = saved.get("history_users", []) or []
 
         # 主题已经在 show_login 里应用过，这里只确保设置同步
         theme.set_current(saved.get("theme", "light"))
@@ -74,12 +84,13 @@ class LoginDialog:
         ttk.Label(title_frame, text="测试脚本工具", font=("Segoe UI", 14, "bold")).pack(side="left")
 
         # 主题切换
-        self.theme_var = tk.StringVar(value=theme.get_current())
+        self.theme_var = tk.StringVar(value=theme.get_label())
         theme_frame = ttk.Frame(title_frame)
         theme_frame.pack(side="right")
         ttk.Label(theme_frame, text="主题:").pack(side="left", padx=(0, 5))
         ttk.Combobox(theme_frame, textvariable=self.theme_var,
-                     values=["light", "dark"], width=6, state="readonly"
+                     values=[theme.get_label(n) for n in theme.THEME_NAMES],
+                     width=10, state="readonly"
                      ).pack(side="left")
         self.theme_var.trace_add("write", self._on_theme_change)
 
@@ -92,21 +103,55 @@ class LoginDialog:
         self.pass_var = tk.StringVar(value=saved.get("password", DEFAULT_PASS))
         self.dir_var = tk.StringVar(value=saved.get("monitor_dir", DEFAULT_DIR))
 
-        self._add_field(form_frame, 0, "SSH_HOST:", self.host_var)
-        self._add_field(form_frame, 1, "SSH_USER:", self.user_var)
+        self._add_field(form_frame, 0, "SSH_HOST:", self.host_var,
+                        values=self._history_hosts)
+        self._add_field(form_frame, 1, "SSH_USER:", self.user_var,
+                        values=self._history_users)
         self._add_field(form_frame, 2, "SSH_PASS:", self.pass_var, show="*")
-        self._add_field(form_frame, 3, "Monitor_Dir:", self.dir_var)
+        self.dir_label = ttk.Label(form_frame, text="TCL Monitor_Dir:")
+        self.dir_label.grid(row=3, column=0, sticky="e", padx=5, pady=4)
+        self.dir_entry = ttk.Entry(form_frame, textvariable=self.dir_var)
+        self.dir_entry.grid(row=3, column=1, sticky="ew", padx=5, pady=4)
         form_frame.columnconfigure(1, weight=1)
 
-        # === 模式选择 ===
-        mode_frame = ttk.Frame(container)
-        mode_frame.pack(fill="x", pady=8)
-        ttk.Label(mode_frame, text="运行模式:").pack(side="left", padx=(0, 10))
-        self.mode_var = tk.StringVar(value="monitor")
-        ttk.Radiobutton(mode_frame, text="监控模式", variable=self.mode_var,
-                        value="monitor", command=self._toggle_batch).pack(side="left", padx=10)
-        ttk.Radiobutton(mode_frame, text="运行/分析脚本模式", variable=self.mode_var,
-                        value="batch", command=self._toggle_batch).pack(side="left", padx=10)
+        # === 脚本类型与运行模式(左右布局) ===
+        modes_frame = ttk.Frame(container)
+        modes_frame.pack(fill="x", pady=8)
+        modes_frame.columnconfigure(0, weight=1)
+        modes_frame.columnconfigure(1, weight=1)
+
+        self.mode_var = tk.StringVar(value=saved.get("last_mode", "monitor"))
+        if self.mode_var.get() == "python_monitor":
+            self.mode_var.set("monitor")
+        self._mode_cards = {}
+
+        tcl_modes = ttk.LabelFrame(modes_frame, text="TCL脚本", padding=6)
+        tcl_modes.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+        self._make_mode_card(
+            tcl_modes, "monitor", "监控模式", "持续监控远程日志"
+        )
+        self._make_mode_card(
+            tcl_modes, "batch", "运行/分析脚本", "批量执行与失败分析"
+        )
+
+        python_modes = ttk.LabelFrame(
+            modes_frame, text="Python脚本", padding=6
+        )
+        python_modes.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
+        self._make_mode_card(
+            python_modes,
+            "python_monitor",
+            "监控模式",
+            "暂未开放",
+            enabled=False,
+        )
+        self._make_mode_card(
+            python_modes,
+            "python_batch",
+            "运行/分析脚本",
+            "远程执行单个pytest脚本",
+        )
+        self._refresh_mode_cards()
 
         self.popup_var = tk.BooleanVar(value=True)
 
@@ -174,14 +219,19 @@ class LoginDialog:
         # 初始显示对应模式
         self._toggle_topo()
 
-        self._add_field(self.batch_frame, 3, "DUT 用户:", self.dut_user_var)
-        self._add_field(self.batch_frame, 4, "DUT 密码:", self.dut_pass_var, show="*")
-        self._add_field(self.batch_frame, 5, "执行命令:", self.cmd_var)
+        # === DUT 用户/密码/执行命令/重试/飞书 ===
+        self._advanced_frame = ttk.Frame(self.batch_frame)
+        self._advanced_frame.grid(row=3, column=0, columnspan=2, sticky="ew")
+        self._advanced_frame.columnconfigure(1, weight=1)
+
+        self._add_field(self._advanced_frame, 0, "DUT 用户:", self.dut_user_var)
+        self._add_field(self._advanced_frame, 1, "DUT 密码:", self.dut_pass_var, show="*")
+        self._add_field(self._advanced_frame, 2, "执行命令:", self.cmd_var)
 
         # 重试次数行
-        ttk.Label(self.batch_frame, text="失败重试次数:").grid(row=6, column=0, sticky="e", padx=5, pady=4)
-        retry_row = ttk.Frame(self.batch_frame)
-        retry_row.grid(row=6, column=1, sticky="w", pady=4)
+        ttk.Label(self._advanced_frame, text="失败重试次数:").grid(row=3, column=0, sticky="e", padx=5, pady=4)
+        retry_row = ttk.Frame(self._advanced_frame)
+        retry_row.grid(row=3, column=1, sticky="w", pady=4)
         ttk.Spinbox(retry_row, from_=1, to=10, width=5,
                     textvariable=self.retry_var).pack(side="left")
         ttk.Label(retry_row, text="（连续 N 次都 fail 才算 fail）",
@@ -189,15 +239,78 @@ class LoginDialog:
 
         # 飞书表格链接(可选,PASS时自动填写结果) — 不保存,每次手动填
         self.feishu_link_var = tk.StringVar(value="")
-        ttk.Label(self.batch_frame, text="飞书表格:").grid(row=7, column=0, sticky="e", padx=5, pady=4)
-        feishu_row = ttk.Frame(self.batch_frame)
-        feishu_row.grid(row=7, column=1, sticky="ew", pady=4)
+        ttk.Label(self._advanced_frame, text="飞书表格:").grid(row=4, column=0, sticky="e", padx=5, pady=4)
+        feishu_row = ttk.Frame(self._advanced_frame)
+        feishu_row.grid(row=4, column=1, sticky="ew", pady=4)
         ttk.Entry(feishu_row, textvariable=self.feishu_link_var,
                   font=("Consolas", 9)).pack(side="left", fill="x", expand=True)
         ttk.Label(feishu_row, text="(可选,PASS自动填写)",
                   foreground="gray").pack(side="left", padx=4)
 
         self.batch_frame.columnconfigure(1, weight=1)
+
+        # === Python单文件配置区 ===
+        self.python_frame = ttk.LabelFrame(
+            container, text="Python单文件配置", padding=10
+        )
+        self.python_dir_var = tk.StringVar(
+            value=saved.get("python_project_dir", DEFAULT_PYTHON_DIR)
+        )
+        self.python_script_var = tk.StringVar(
+            value=saved.get("python_script_name", "")
+        )
+        self.python_json_var = tk.StringVar(
+            value=saved.get("python_json_file", "")
+        )
+        self.python_resolved_var = tk.StringVar(value="")
+        self.python_command_var = tk.StringVar(value="")
+        self.python_lookup_var = tk.StringVar(
+            value="输入脚本文件名后点击查找,开始时也会自动查找"
+        )
+        self._python_lookup_in_progress = False
+
+        self._add_field(
+            self.python_frame, 0, "Python工作目录:", self.python_dir_var
+        )
+        ttk.Label(self.python_frame, text="脚本文件名:").grid(
+            row=1, column=0, sticky="e", padx=5, pady=4
+        )
+        script_row = ttk.Frame(self.python_frame)
+        script_row.grid(row=1, column=1, sticky="ew", padx=5, pady=4)
+        python_script_entry = ttk.Entry(
+            script_row, textvariable=self.python_script_var
+        )
+        python_script_entry.pack(side="left", fill="x", expand=True)
+        ttk.Button(
+            script_row,
+            text="查找",
+            width=8,
+            command=self._start_python_lookup,
+        ).pack(side="left", padx=(6, 0))
+        python_script_entry.bind(
+            "<Return>", lambda event: self._start_python_lookup()
+        )
+        self._add_field(
+            self.python_frame, 2, "JSON配置:", self.python_json_var
+        )
+        self._add_field(
+            self.python_frame, 3, "解析路径:", self.python_resolved_var
+        )
+        self._add_field(
+            self.python_frame, 4, "执行命令:", self.python_command_var
+        )
+        ttk.Label(
+            self.python_frame,
+            textvariable=self.python_lookup_var,
+            foreground="gray",
+        ).grid(row=5, column=0, columnspan=2, sticky="w", padx=5, pady=4)
+        self.python_frame.columnconfigure(1, weight=1)
+        self.python_script_var.trace_add(
+            "write", self._on_python_lookup_input_changed
+        )
+        self.python_json_var.trace_add(
+            "write", self._on_python_lookup_input_changed
+        )
 
         # 返回登录时恢复模式
         if initial_scripts:
@@ -210,25 +323,107 @@ class LoginDialog:
         btn_frame.pack(fill="x", pady=(5, 0))
         ttk.Button(btn_frame, text="取消", width=12,
                    command=self._on_cancel).pack(side="right", padx=4)
-        ttk.Button(btn_frame, text="开始", width=12, style="Accent.TButton",
-                   command=self._on_connect).pack(side="right", padx=4)
+        self.start_btn = ttk.Button(
+            btn_frame,
+            text="开始",
+            width=12,
+            style="Accent.TButton",
+            command=self._on_connect,
+        )
+        self.start_btn.pack(side="right", padx=4)
 
         # 构建完成后再强制 apply 一次，确保所有 ttk 控件样式刷新
         self.top.update_idletasks()
         theme.apply(self.top)
+        # 居中显示
+        try:
+            w = self.top.winfo_width()
+            h = self.top.winfo_height()
+            x = self.top.winfo_screenwidth() // 2 - w // 2
+            y = self.top.winfo_screenheight() // 2 - h // 2
+            self.top.geometry(f"+{max(0, x)}+{max(0, y)}")
+        except tk.TclError:
+            pass
 
-    def _add_field(self, parent, row, label, var, show=None):
+    def _add_field(self, parent, row, label, var, show=None, values=None):
         ttk.Label(parent, text=label).grid(row=row, column=0, sticky="e", padx=5, pady=4)
         kwargs = {"textvariable": var}
         if show:
             kwargs["show"] = show
-        entry = ttk.Entry(parent, **kwargs)
-        entry.grid(row=row, column=1, sticky="ew", padx=5, pady=4)
+        if values:
+            combo = ttk.Combobox(parent, values=values, **kwargs)
+            combo.grid(row=row, column=1, sticky="ew", padx=5, pady=4)
+        else:
+            entry = ttk.Entry(parent, **kwargs)
+            entry.grid(row=row, column=1, sticky="ew", padx=5, pady=4)
+
+    def _make_mode_card(self, parent, name, title, desc, enabled=True):
+        """创建紧凑模式卡片,所有可用卡片共用一个选择变量。"""
+        pal = theme.palette()
+        card = tk.Frame(
+            parent,
+            bg=pal["card_bg"],
+            relief="solid",
+            bd=1,
+            cursor="hand2" if enabled else "arrow",
+            padx=9,
+            pady=5,
+        )
+        tk.Label(
+            card,
+            text=title,
+            bg=pal["card_bg"],
+            fg=pal["fg"] if enabled else pal["muted"],
+            font=("Segoe UI", 10, "bold"),
+        ).pack(anchor="w")
+        tk.Label(
+            card,
+            text=desc,
+            bg=pal["card_bg"],
+            fg=pal["muted"],
+            font=("Segoe UI", 8),
+        ).pack(anchor="w")
+        if enabled:
+            card.bind("<Button-1>", lambda e, n=name: self._select_mode(n))
+            for child in card.winfo_children():
+                child.bind(
+                    "<Button-1>", lambda e, n=name: self._select_mode(n)
+                )
+        self._mode_cards[name] = (card, enabled)
+        card.pack(side="left", fill="x", expand=True, padx=3)
+        return card
+
+    def _select_mode(self, name):
+        self.mode_var.set(name)
+        self._refresh_mode_cards()
+        self._toggle_batch()
+
+    def _refresh_mode_cards(self):
+        """刷新卡片选中态（高亮边框）"""
+        pal = theme.palette()
+        current = self.mode_var.get()
+        for name, (card, enabled) in self._mode_cards.items():
+            selected = enabled and name == current
+            card.configure(
+                bg=pal["card_bg"] if not selected else pal["hover"],
+                highlightbackground=(
+                    pal["accent"] if selected else pal["border"]
+                ),
+                highlightthickness=2 if selected else 1,
+            )
+            for child in card.winfo_children():
+                child.configure(
+                    bg=pal["card_bg"] if not selected else pal["hover"]
+                )
 
     def _on_theme_change(self, *_):
-        new_theme = self.theme_var.get()
-        theme.set_current(new_theme)
+        label = self.theme_var.get()
+        for name in theme.THEME_NAMES:
+            if theme.get_label(name) == label:
+                theme.set_current(name)
+                break
         theme.apply(self.top)
+        self._refresh_mode_cards()
 
     @staticmethod
     def _set_icon(window):
@@ -262,12 +457,20 @@ class LoginDialog:
         return token, sheet_id
 
     def _toggle_batch(self):
-        if self.mode_var.get() == "batch":
+        self.batch_frame.pack_forget()
+        self.python_frame.pack_forget()
+        mode = self.mode_var.get()
+        if mode == "batch":
             self.batch_frame.pack(fill="both", expand=True, pady=(0, 8))
-            self.top.geometry("")
+        elif mode == "python_batch":
+            self.python_frame.pack(fill="x", pady=(0, 8))
+        if mode.startswith("python_"):
+            self.dir_label.grid_remove()
+            self.dir_entry.grid_remove()
         else:
-            self.batch_frame.pack_forget()
-            self.top.geometry("")
+            self.dir_label.grid()
+            self.dir_entry.grid()
+        self.top.update_idletasks()
 
     def _toggle_topo(self):
         """切换单机/组网模式显示"""
@@ -277,7 +480,7 @@ class LoginDialog:
         else:
             self._single_frame.grid_forget()
             self._multi_frame.grid(row=2, column=0, columnspan=2, sticky="ew", padx=0, pady=0)
-        self.top.geometry("")
+        self.top.update_idletasks()
 
     def _refresh_dut_listbox(self):
         """刷新DUT设备列表显示"""
@@ -330,20 +533,160 @@ class LoginDialog:
         self._dut_devices.pop(idx)
         self._refresh_dut_listbox()
 
+    def _on_python_lookup_input_changed(self, *_):
+        if not hasattr(self, "python_resolved_var"):
+            return
+        self.python_resolved_var.set("")
+        self.python_command_var.set("")
+
+    def _start_python_lookup(self, start_after=False):
+        """后台查找远程脚本,避免SSH连接阻塞Tk主线程。"""
+        if self._python_lookup_in_progress:
+            return
+        project_dir = self.python_dir_var.get().strip()
+        script_name = self.python_script_var.get().strip()
+        json_file = self.python_json_var.get().strip()
+        if not project_dir or not script_name or not json_file:
+            messagebox.showwarning(
+                "输入不完整",
+                "请填写Python工作目录、脚本文件名和JSON配置",
+                parent=self.top,
+            )
+            return
+        try:
+            normalized_name = normalize_script_name(script_name)
+        except ValueError as exc:
+            messagebox.showwarning("脚本名无效", str(exc), parent=self.top)
+            return
+
+        self._python_lookup_in_progress = True
+        self.start_btn.config(state=tk.DISABLED)
+        self.python_lookup_var.set("正在连接服务器并查找脚本...")
+
+        def _worker():
+            try:
+                matches, config_exists = find_remote_python_scripts(
+                    self.host_var.get().strip(),
+                    self.user_var.get().strip(),
+                    self.pass_var.get(),
+                    project_dir,
+                    normalized_name,
+                    json_file,
+                )
+                error = None
+            except Exception as exc:
+                matches, config_exists, error = [], False, str(exc)
+            try:
+                self.top.after(
+                    0,
+                    lambda: self._finish_python_lookup(
+                        matches, config_exists, error, json_file, start_after
+                    ),
+                )
+            except (tk.TclError, RuntimeError):
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _finish_python_lookup(
+        self, matches, config_exists, error, json_file, start_after
+    ):
+        self._python_lookup_in_progress = False
+        self.start_btn.config(state=tk.NORMAL)
+        if error:
+            self.python_lookup_var.set("查找失败")
+            messagebox.showerror("远程查找失败", error, parent=self.top)
+            return
+        if not config_exists:
+            self.python_lookup_var.set("JSON配置不存在")
+            messagebox.showwarning(
+                "JSON配置不存在",
+                f"远程data/{json_file}不存在",
+                parent=self.top,
+            )
+            return
+        if not matches:
+            self.python_lookup_var.set("未找到脚本")
+            messagebox.showwarning(
+                "未找到脚本",
+                "在远程automation_python/tests目录下未找到该文件",
+                parent=self.top,
+            )
+            return
+        selected = matches[0]
+        if len(matches) > 1:
+            selected = self._choose_python_match(matches)
+            if not selected:
+                self.python_lookup_var.set("已取消路径选择")
+                return
+        self.python_resolved_var.set(selected)
+        self.python_command_var.set(build_pytest_command(selected, json_file))
+        self.python_lookup_var.set(f"已找到唯一脚本: {selected}")
+        if start_after and self.mode_var.get() == "python_batch":
+            self._finalize_connect()
+
+    def _choose_python_match(self, matches):
+        """同名脚本超过一个时要求用户明确选择。"""
+        dialog = tk.Toplevel(self.top)
+        dialog.title("选择Python脚本路径")
+        dialog.transient(self.top)
+        dialog.grab_set()
+        frame = ttk.Frame(dialog, padding=12)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="发现多个同名脚本,请选择:").pack(anchor="w")
+        listbox = tk.Listbox(frame, width=90, height=min(10, len(matches)))
+        listbox.pack(fill="both", expand=True, pady=8)
+        for match in matches:
+            listbox.insert(tk.END, match)
+        listbox.selection_set(0)
+        result = {"value": ""}
+
+        def _confirm():
+            selection = listbox.curselection()
+            if selection:
+                result["value"] = listbox.get(selection[0])
+            dialog.destroy()
+
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x")
+        ttk.Button(buttons, text="取消", command=dialog.destroy).pack(
+            side="right", padx=4
+        )
+        ttk.Button(buttons, text="确定", command=_confirm).pack(
+            side="right", padx=4
+        )
+        self.top.wait_window(dialog)
+        return result["value"]
+
     def validate_fields(self):
         empty = []
         values = {
             "host": self.host_var.get(),
             "user": self.user_var.get(),
             "password": self.pass_var.get(),
-            "monitor_dir": self.dir_var.get(),
         }
+        if self.mode_var.get() in ("monitor", "batch"):
+            values["monitor_dir"] = self.dir_var.get()
         for key, val in values.items():
             if not val.strip():
                 empty.append(self.FIELD_LABELS[key])
         return empty
 
     def _on_connect(self):
+        empty = self.validate_fields()
+        if empty:
+            messagebox.showwarning(
+                "输入不完整",
+                f"请填写以下字段:{', '.join(empty)}",
+                parent=self.top,
+            )
+            return
+        if self.mode_var.get() == "python_batch":
+            self._start_python_lookup(start_after=True)
+            return
+        self._finalize_connect()
+
+    def _finalize_connect(self):
         empty = self.validate_fields()
         if empty:
             messagebox.showwarning("输入不完整", f"请填写以下字段：{', '.join(empty)}")
@@ -359,7 +702,11 @@ class LoginDialog:
             "host": self.host_var.get().strip(),
             "user": self.user_var.get().strip(),
             "password": self.pass_var.get(),
-            "monitor_dir": self.dir_var.get().strip(),
+            "monitor_dir": (
+                self.python_dir_var.get().strip()
+                if mode == "python_batch"
+                else self.dir_var.get().strip()
+            ),
             "mode": mode,
             "popup": self.popup_var.get(),
         }
@@ -386,11 +733,47 @@ class LoginDialog:
             fs_token, fs_sheet = self._parse_feishu_link(feishu_link)
             self._result["feishu_spreadsheet_token"] = fs_token
             self._result["feishu_sheet_id"] = fs_sheet
+        elif mode == "python_batch":
+            resolved_path = self.python_resolved_var.get().strip()
+            if not resolved_path:
+                messagebox.showwarning(
+                    "脚本尚未解析",
+                    "请先查找并确认远程Python脚本路径",
+                    parent=self.top,
+                )
+                return
+            self._result["python_project_dir"] = (
+                self.python_dir_var.get().strip()
+            )
+            self._result["python_script_name"] = (
+                self.python_script_var.get().strip()
+            )
+            self._result["python_script_path"] = resolved_path
+            self._result["python_json_file"] = (
+                self.python_json_var.get().strip()
+            )
+            self._result["python_command"] = (
+                self.python_command_var.get().strip()
+            )
+            self._result["scripts"] = [resolved_path]
 
         try:
             saved_retry = max(1, int(self.retry_var.get()))
         except (ValueError, tk.TclError):
             saved_retry = MAX_RETRY
+
+        # 更新历史记录（最近 10 条，去重）
+        def _push_history(history, value):
+            if not value:
+                return history
+            items = [v for v in history if v != value]
+            items.insert(0, value)
+            return items[:10]
+
+        host_v = self.host_var.get().strip()
+        user_v = self.user_var.get().strip()
+        hosts = _push_history(self._history_hosts, host_v)
+        users = _push_history(self._history_users, user_v)
 
         _save_settings({
             "host": self.host_var.get().strip(),
@@ -405,7 +788,13 @@ class LoginDialog:
             "dut_pass": self.dut_pass_var.get(),
             "automation_cmd": self.cmd_var.get().strip(),
             "max_retry": saved_retry,
+            "python_project_dir": self.python_dir_var.get().strip(),
+            "python_script_name": self.python_script_var.get().strip(),
+            "python_json_file": self.python_json_var.get().strip(),
+            "last_mode": mode,
             "theme": theme.get_current(),
+            "history_hosts": hosts,
+            "history_users": users,
         })
 
         self.top.destroy()

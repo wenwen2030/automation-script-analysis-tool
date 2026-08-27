@@ -38,8 +38,9 @@ RESULT_PATTERNS = {
     "errDeviceDied": re.compile(r"errDeviceDied"),
 }
 
-# 关键事件模式
-FAIL_LINE_RE = re.compile(r"\bFail\b.*", re.I)
+# 关键事件模式：真正的失败判定行是 "#Proc -- Fail:"（脚本 check 失败），
+# 不能匹配任意含 "fail" 的文本（例如步骤描述 "login fail" 这类负向用例）
+FAIL_LINE_RE = re.compile(r"#Proc\s*--\s*Fail\s*:")
 ERR_LINE_RE = re.compile(r"#Err\b.*")
 ERREXE_RE = re.compile(r"errExe\s*\{(.+?)\}")
 TIMEOUT_RE = re.compile(r"timeout\s+on:\s*ip:\s*(\S+).*?csl:\s*(\S+)", re.I)
@@ -355,7 +356,8 @@ def analyze(text, script_name=None, search_dir=None):
     """
     result = detect_result(text)
     meta = extract_meta(text)
-    failures = find_failure_lines(text)
+    # PASS 日志不提取失败点（日志里可能包含 "fail" 字样，如步骤描述，但不是真失败）
+    failures = find_failure_lines(text) if result != "pass" else []
 
     # 为每个 fail 点生成上下文 + step + 现象 + 组包
     script_path = find_local_script(script_name) if script_name else None

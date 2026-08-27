@@ -9,6 +9,7 @@ import sys
 from .ui.login_dialog import show_login
 from .ui.monitor_panel import MonitorPanel
 from .ui.batch_panel import BatchControlPanel
+from .ui.python_batch_panel import PythonBatchControlPanel
 from .analysis.script_index import get_index
 from .integrations.updater import check_update
 
@@ -45,6 +46,20 @@ def main():
             panel = MonitorPanel(
                 params["host"], params["user"], params["password"],
                 params["monitor_dir"], params["popup"],
+            )
+            panel.run()
+            if panel.go_back:
+                continue
+            break
+        elif params["mode"] == "python_batch":
+            panel = PythonBatchControlPanel(
+                host=params["host"],
+                user=params["user"],
+                password=params["password"],
+                project_dir=params["python_project_dir"],
+                script_path=params["python_script_path"],
+                json_file=params["python_json_file"],
+                popup_enabled=params["popup"],
             )
             panel.run()
             if panel.go_back:

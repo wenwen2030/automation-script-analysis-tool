@@ -100,7 +100,7 @@ class AiChatTab(ttk.Frame):
         # Token统计显示
         self.token_var = tk.StringVar(value="Token: 0")
         ttk.Label(toolbar, textvariable=self.token_var, 
-                  foreground="#888888").pack(side="left", padx=(12, 0))
+                  foreground=theme.color("muted")).pack(side="left", padx=(12, 0))
 
         ttk.Button(toolbar, text="清空对话", width=10,
                    command=self._clear_chat).pack(side="right")
@@ -124,14 +124,17 @@ class AiChatTab(ttk.Frame):
 
         # 对话文本样式
         self.chat_text.tag_configure("user_label",
-                                     foreground="#569cd6", font=("Consolas", 10, "bold"))
+                                     foreground=theme.color("accent"),
+                                     font=("Consolas", 10, "bold"))
         self.chat_text.tag_configure("ai_label",
-                                     foreground="#4ec9b0", font=("Consolas", 10, "bold"))
-        self.chat_text.tag_configure("user_msg", foreground="#d4d4d4")
-        self.chat_text.tag_configure("ai_msg", foreground="#d4d4d4")
+                                     foreground=theme.color("success"),
+                                     font=("Consolas", 10, "bold"))
+        self.chat_text.tag_configure("user_msg", foreground=pal["fg"])
+        self.chat_text.tag_configure("ai_msg", foreground=pal["fg"])
         self.chat_text.tag_configure("system_msg",
-                                     foreground="#888888", font=("Consolas", 9, "italic"))
-        self.chat_text.tag_configure("error_msg", foreground="#f44747")
+                                     foreground=theme.color("muted"),
+                                     font=("Consolas", 9, "italic"))
+        self.chat_text.tag_configure("error_msg", foreground=theme.color("danger"))
 
         # 底部输入区
         input_frame = ttk.Frame(self)
